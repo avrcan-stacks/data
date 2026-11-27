@@ -1,5 +1,11 @@
 # 03 — Migracijska matrica za svih 31 bazu
 
+> **Ažuriranje 2026-11-18 (dok. 85, 86) — povijesna matrica, bilješka na vrhu ima prednost.**
+> - **Redak `postgres` (Uzorita) više nije kandidat za migraciju**: legacy Uzorita aplikacija se gasi, a legacy aplikacijski objekti u bazi `postgres` čiste se u fazi 5 (dok. 86). Legacy objekti **još postoje (nije očišćeno)**; dump je napravljen. Baza `postgres` ostaje na `postgis` kao administrativna baza; ne seli se i ne briše.
+> - **Produkcijski tenant `uzorita` u Stay.hr ostaje** (u `stay_platform_db`) i nije legacy. Preostala veza je `UZORITA_DB_*` u 4 Stay kontejnera (+ rola `stay_uzorita_ro`), uklanja se fazama 3 i 5.
+> - **Redci `predix` i `test_predix` su zastarjeli**: projekt Predix se gasi, baze više nisu u `pg_database` (dok. 85).
+> - **Gate D = 4 baze**: finestar_erp_db, fiskal, mozzart_db, superclean_db.
+
 Status: prijedlog 14.11.2026.; **nijedna baza nije preseljena**. Sadašnje odredište svih redaka je postojeći kontejner postgis. Ciljevi u tablici nisu odobrenje za provedbu.
 
 UVJETNO znači da najprije treba zatvoriti navedene gateove. ZADRŽATI znači da se baza zasad ne seli iz PostGIS-a zbog potvrđenog testnog zahtjeva ili nerazjašnjene namjene. Ni redak bez te oznake nije oslobođen backup/restore, single-writer i app-validation preduvjeta.
@@ -84,7 +90,7 @@ UVJETNO znači da najprije treba zatvoriti navedene gateove. ZADRŽATI znači da
 - Stay i Tablio produkcija koriste obični PostgreSQL backend. Njihova testna politika nije isto što i produkcijska prostorna ovisnost; relevantni testni workflow ostaje sačuvan.
 - Predix ima primijenjenu legacy prostornu migraciju. Kopiranje postojeće sheme i izgradnja prazne sheme moraju se testirati odvojeno.
 - Svi netemplate redci s instaliranim PostGIS-om osim Farma/Minidepo imaju nula preostalih aplikacijskih dependency kandidata nakon parent/internal klasifikacije. To nije dokaz odsutnosti runtime SQL-a.
-- postgres je aplikacijska baza: prenositi public podatke, owner/ACL i Uzorita/Stay veze; tiger/topology config sadržaj se ne odbacuje bez pregleda.
+- postgres je aplikacijska baza: prenositi public podatke, owner/ACL i Uzorita/Stay veze; tiger/topology config sadržaj se ne odbacuje bez pregleda. **[Zastarjelo 2026-11-18: legacy Uzorita se gasi, ne prenosi; vidjeti bilješku na vrhu i dok. 86.]**
 
 Trenutačno preporučena razdioba nakon zatvaranja uvjeta: **25 baza prema postgres, 5 prema postgis (2 prostorne + 3 zadržane testne), 1 prema immich-db**. Broj 5 nije tvrdnja da svih pet koristi aplikacijske geometrije. Ako se odobri i dokaže uklanjanje PostGIS testne politike, te tri baze mogu kasnije u postgres; prije toga cilj 28 + 2 + 1 nije odobren.
 

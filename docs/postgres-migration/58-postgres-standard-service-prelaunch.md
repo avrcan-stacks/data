@@ -80,6 +80,8 @@ Stvarna potreba 25 baza koje su PENDING (dok. 03/57), nasuprot sadržaju imagea 
 
 Zaključak: za **pokretanje praznog servisa** nema blokade vezane uz ekstenzije; za **migraciju** 5–6 baza s PostGIS-om ostaje otvoren gate D (nije riješen ovim dokumentom).
 
+> **Ažuriranje 2026-11-18 (dok. 85, 86):** gate D se prema stvarnom inventaru svodi na **4 baze: finestar_erp_db, fiskal, mozzart_db, superclean_db**. `postgres` (legacy Uzorita) izlazi iz gatea jer se legacy aplikacija gasi, a ne migrira — legacy objekti u njoj **još postoje (nije očišćeno)**, a sama baza ostaje na `postgis` kao administrativna. `predix` je uklonjen (dok. 85). Tenant `uzorita` u Stay.hr nije legacy i ostaje.
+
 ## 5. Image: locale, WAL, memorija, autentikacija
 
 1. **Locale/encoding.** Izvorne baze: `UTF8`, `en_US.utf8`/`en_US.utf8`, provider `c` (libc); jedina razlika u pisanju je `headscale` (`en_US.UTF-8`, isto značenje). Novi: `LANG=en_US.utf8` u imageu + `--encoding=UTF8 --locale=en_US.utf8` → **podudara se**. Već poznati nesklad verzije kolacije (glibc 2.31 → 2.36) na 8 baza i `template_postgis` (dok. 06 R05) ostaje otvoren uvjet za restore (REINDEX prije REFRESH VERSION), ne za start.
@@ -207,7 +209,7 @@ Zaustavljanje i uklanjanje samo kontejnera `postgres` (`docker compose -f docker
 
 **Uvjeti/otvorene stavke koje ne blokiraju start praznog clustera, ali moraju biti riješene prije migracije:**
 
-4. Gate D (PostGIS za `postgres`/Uzorita, finestar_erp_db, fiskal, mozzart_db, predix, superclean_db) — odluka i test Django GIS backenda (dok. 03, R07, R08).
+4. Gate D (PostGIS za finestar_erp_db, fiskal, mozzart_db, superclean_db; **ažurirano 2026-11-18:** `postgres`/Uzorita i `predix` su izašli, dok. 85/86) — odluka i test Django GIS backenda (dok. 03, R07, R08).
 5. `qubit_user`: promjena `cron.database_name` u `qubit_user` i restart **samo** `postgres` prije restorea te baze (dok. 07).
 6. Nesklad kolacije (R05), tuning WAL/`maintenance_work_mem` za restore velikih baza (CrowdSec), serijski valovi radi IO/swapa (R17).
 7. Provjera da nijedna aplikacija ne razrješava host `postgres` iz konfiguracije (§7, NOT VERIFIED).

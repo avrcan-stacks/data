@@ -2,6 +2,8 @@
 
 Datum audita: 18.11.2026. Način: samo čitanje (Docker metapodaci, `pg_catalog` upiti u `BEGIN READ ONLY … ROLLBACK`, čitanje konfiguracija). Nijedna konfiguracija, kontejner, baza ni žurnal nije mijenjan. Lozinke i tajne nisu ispisivane. Veličine i veze su presjek živog sustava, ne transakcijski snapshot.
 
+> **Ažuriranje 2026-11-18 (dok. 85, 86) — ovaj inventar je snimak ranije istog dana.** Baza `postgres` na `postgis` sadrži **legacy Uzorita aplikacijske objekte** (kontejneri `uzorita-celery-*`, `uzorita-frontend`, `uzorita-media`, `tailscale-booking-browser` — legacy aplikacija se gasi); legacy objekti **još postoje, NIJE očišćeno**. Baza je ujedno administrativna i ostaje. Produkcijski tenant `uzorita` u Stay.hr (`stay_platform_db`) ostaje aktivan i nije legacy; preostala veza je `UZORITA_DB_*` u 4 Stay kontejnera. Baze `predix` i `test_predix` više nisu u `pg_database` (dok. 85) i ne računaju se kao aktivne; time se popis PostGIS baza koje blokiraju migraciju (gate D) svodi na **finestar_erp_db, fiskal, mozzart_db, superclean_db**.
+
 ## 1. Sažetak aktualne arhitekture
 
 - Planirana trostruka podjela (`postgres` / `postgis` / `immich-db`) **ostvarena je samo djelomično**: ostvaren je samo dio `immich-db`.

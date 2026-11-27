@@ -1,5 +1,7 @@
 # 04 — Runbook migracije
 
+> **Ažuriranje 2026-11-18 (dok. 85, 86):** (1) Val **E** više ne sadrži migraciju baze `postgres`: legacy Uzorita se gasi po fazama 3–5 iz dok. 86, a baza `postgres` ostaje na `postgis` kao administrativna (ne vraćati u nju dump, ne brisati). U valu E ostaje samo `stay_platform_db`, uz oprez da se mijenja `DB_HOST`, a ne `UZORITA_DB_HOST`, dok `UZORITA_DB_*` ne bude uklonjen. Tenant `uzorita` u Stay.hr nije legacy i ostaje. (2) Legacy objekti u bazi `postgres` **još nisu očišćeni**. (3) U valu **D** `predix` je uklonjen (dok. 85); ostaju finestar_erp_db (+ racunai_intermediary), mozzart_db, fiskal/smoke, superclean_db.
+
 Status: **plan, nije izvršen**. Sve radnje koje stvaraju dump, restore instancu, mijenjaju konfiguraciju ili podatke pripadaju budućoj odobrenoj fazi. Ne pokretati produkcijski Compose, ALTER/CREATE/DROP, REINDEX, reload, restart ni aplikacijske migracije na temelju ovog dokumenta bez izričitog odobrenja.
 
 ## Pristup i sigurnosne granice
@@ -40,7 +42,7 @@ Ne uklanjati ekstenziju na izvoru. Na kopiji pregledati puni TOC i sastaviti eks
 
 postgres i farma_db sadrže tiger/topology config objekte i farma orphan funkcije. Za njih nije dovoljan slijepi filter naziva: probati službeni PostGIS restore/upgrade postupak, sačuvati korisničke modifikacije spatial_ref_sys i sve nepoznate podatke. Izostavljanje objekta zahtijeva dokaz o pripadnosti ekstenziji i pregled arhive. Ako se ne može sigurno dokazati, baza ostaje HOLD ili se target obnavlja s PostGIS-om do zasebnog rješenja.
 
-U standardnom targetu postgres ostaje ime Uzorita baze. Potrebna je prethodno pripremljena prazna baza tog imena, a konekcija za administraciju preko druge čiste baze. Ne vraćati dump u već popunjenu admin bazu.
+[Zastarjelo 2026-11-18: Uzorita se ne migrira, vidjeti bilješku na vrhu i dok. 86.] U standardnom targetu postgres ostaje ime Uzorita baze. Potrebna je prethodno pripremljena prazna baza tog imena, a konekcija za administraciju preko druge čiste baze. Ne vraćati dump u već popunjenu admin bazu.
 
 ## 2. Predloženi valovi
 
@@ -49,8 +51,8 @@ U standardnom targetu postgres ostaje ime Uzorita baze. Potrebna je prethodno pr
 | A | test_predix, test_qubit_user, test_stay_platform_db | tek nakon potvrde vlasnika da nema aktivne upotrebe; test_* ime nije dokaz; provjera općeg restore/ACL postupka |
 | B | roamkit staging, omnimsgio, parkschloss, tablio_platform_db | potvrđeni app/CI backend; mali neprostorni kandidati, svaki zaseban cutover prozor |
 | C | chatwoot | vector, tri IVFFlat indeksa, web+sidekiq+backup endpoint |
-| D | finestar_erp_db i racunai_intermediary; predix; mozzart_db; fiskal/smoke; superclean_db | zasebni app valovi; ERP/Superclean tek nakon PostGIS backend promjene; sačuvati povezane endpoint veze |
-| E | postgres (Uzorita), stay_platform_db i povezani Uzorita read klijenti | zajednički write-freeze ako postoji aktivna sinkronizacija; odvojeni primary/legacy aliasi |
+| D | finestar_erp_db i racunai_intermediary; ~~predix~~ (uklonjen, dok. 85); mozzart_db; fiskal/smoke; superclean_db | zasebni app valovi; ERP/Superclean tek nakon PostGIS backend promjene; sačuvati povezane endpoint veze |
+| E | ~~postgres (Uzorita)~~ (legacy se gasi, dok. 86), stay_platform_db i ~~povezani Uzorita read klijenti~~ (`UZORITA_DB_*` se uklanja) | zajednički write-freeze ako postoji aktivna sinkronizacija; odvojeni primary/legacy aliasi |
 | F | qubit_user, headscale i powerdns prema QuBIT vezama; snappymail, mailblocklist, nextcloud | razdvojeni prozori uz koordinaciju identiteta/DNS-a/maila; bez gubitka mrežnog pristupa tijekom rada |
 | G | immich | zaseban target s istim vector/vchord verzijama; server i svi bridge/helper writeri u jednom prozoru |
 | H | crowdsec | najveća baza, zaseban izmjeren prozor i disk gate; bez paralelnog velikog restorea |
