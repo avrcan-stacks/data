@@ -1,0 +1,15 @@
+# Isolated PG18 rehearsal; not connected to production Compose.
+FROM ghcr.io/tensorchord/vchord-postgres:pg18-v1.1.1@sha256:2cfaf4ea4cf744dd53c750b82901fb1bc118a4e3b96ab5b499ce690b4f124cd8 AS vchord_ext
+FROM postgres:18.7-bookworm@sha256:e7213419f07ddec4185ba84d357ab644cf19c52e7ef95ac59ff37cb6c8e1c763
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      postgresql-18-postgis-3=3.6.4+dfsg-2.pgdg12+1 \
+      postgresql-18-postgis-3-scripts=3.6.4+dfsg-2.pgdg12+1 \
+      postgresql-18-cron=1.6.8-1.pgdg12+3 \
+      postgresql-18-pgvector=0.8.7-1.pgdg12+2; \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=vchord_ext /usr/lib/postgresql/18/lib/vchord.so /usr/lib/postgresql/18/lib/vchord.so
+COPY --from=vchord_ext /usr/share/postgresql/18/extension/vchord.control /usr/share/postgresql/18/extension/vchord.control
+COPY --from=vchord_ext /usr/share/postgresql/18/extension/vchord--*.sql /usr/share/postgresql/18/extension/
+RUN set -eux; postgres --version; test -f /usr/share/postgresql/18/extension/postgis_tiger_geocoder.control; ldd /usr/lib/postgresql/18/lib/vchord.so > /tmp/vchord.ldd; ! grep -q 'not found' /tmp/vchord.ldd

@@ -1,0 +1,12 @@
+# Preserve the production extension binaries and libc; upgrade only the PG16 packages.
+FROM postgis-local:16-bookworm-postgis3-cron-vchord1.1.1
+RUN set -eux; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      postgresql-16=16.16-1.pgdg12+1 postgresql-client-16=16.16-1.pgdg12+1; \
+    test "$(dpkg-query -W -f='${Version}' libc6)" = '2.36-9+deb12u13'; \
+    test "$(dpkg-query -W -f='${Version}' postgresql-16-postgis-3)" = '3.6.2+dfsg-1.pgdg12+1'; \
+    test "$(dpkg-query -W -f='${Version}' postgresql-16-cron)" = '1.6.7-2.pgdg12+1'; \
+    test "$(dpkg-query -W -f='${Version}' postgresql-16-pgvector)" = '0.8.2-1.pgdg12+1'; \
+    postgres --version | grep -E ' 16[.]16([[:space:]]|$)'; \
+    rm -rf /var/lib/apt/lists/*

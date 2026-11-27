@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1
+# linux/amd64 manifest pinned on 2026-11-14. No existing image is retagged.
+FROM postgres:19.0-bookworm@sha256:c5cd2e9e92b375f6d9742e496e2755579681c00921081cd701cf74e82e8d67ac AS extension_builder
+
+# Build against the same PG minor and libpq ABI as the final image.
+RUN set -eux; \
+    test "$PG_MAJOR" = "19"; \
+    postgres --version | grep -E ' 19[.]0([[:space:]]|$)'; \
+    libpq_version="$(dpkg-query -W -f='${Version}' libpq5)"; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      build-essential ca-certificates curl \
+      "postgresql-server-dev-19=$PG_VERSION" \
+      "libpq-dev=$libpq_version"; \
+    pg_config --version | grep -E ' 19[.]0([[:space:]]|$)'; \
+    rm -rf /var/lib/apt/lists/*
+
+# Fixed upstream source release; fail rather than substitute a newer version.
+RUN set -eux; \
+    curl --fail --location --retry 3 \
+      https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v0.8.7 \
+      -o /tmp/vector.tar.gz; \
+    echo "cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85  /tmp/vector.tar.gz" | sha256sum -c -; \
+    mkdir /tmp/vector; \
+    tar -xzf /tmp/vector.tar.gz --strip-components=1 -C /tmp/vector; \
+    make -C /tmp/vector -j2 OPTFLAGS="" with_llvm=no PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config; \
+    make -C /tmp/vector install DESTDIR=/out OPTFLAGS="" with_llvm=no PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config
+
+# pg_cron upstream v1.6.8 exposes SQL extension version 1.6.
+RUN set -eux; \
+    curl --fail --location --retry 3 \
+      https://codeload.github.com/citusdata/pg_cron/tar.gz/refs/tags/v1.6.8 \
+      -o /tmp/cron.tar.gz; \
+    echo "c19ab9bb35406c60fb51ecda993737c083850abe424acb6c1030439d00a1f8e4  /tmp/cron.tar.gz" | sha256sum -c -; \
+    mkdir /tmp/cron; \
+    tar -xzf /tmp/cron.tar.gz --strip-components=1 -C /tmp/cron; \
+    make -C /tmp/cron -j2 with_llvm=no PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config; \
+    make -C /tmp/cron install DESTDIR=/out with_llvm=no PG_CONFIG=/usr/lib/postgresql/19/bin/pg_config
+
+FROM postgres:19.0-bookworm@sha256:c5cd2e9e92b375f6d9742e496e2755579681c00921081cd701cf74e82e8d67ac
+
+COPY --from=extension_builder /out/usr/lib/postgresql/19/lib/vector.so /usr/lib/postgresql/19/lib/vector.so
+COPY --from=extension_builder /out/usr/lib/postgresql/19/lib/pg_cron.so /usr/lib/postgresql/19/lib/pg_cron.so
+COPY --from=extension_builder /out/usr/share/postgresql/19/extension/ /usr/share/postgresql/19/extension/
+
+RUN set -eux; \
+    postgres --version | grep -E ' 19[.]0([[:space:]]|$)'; \
+    grep -Eq "^default_version = '0[.]8[.]7'$" /usr/share/postgresql/19/extension/vector.control; \
+    grep -Eq "^default_version = '1[.]6'$" /usr/share/postgresql/19/extension/pg_cron.control; \
+    for ext in pg_stat_statements pgcrypto pg_trgm uuid-ossp pageinspect fuzzystrmatch; do \
+      test -f "/usr/share/postgresql/19/extension/$ext.control"; \
+    done; \
+    test ! -e /usr/share/postgresql/19/extension/postgis.control; \
+    test ! -e /usr/share/postgresql/19/extension/vchord.control; \
+    ldd /usr/lib/postgresql/19/lib/vector.so > /tmp/vector.ldd; \
+    ! grep -q 'not found' /tmp/vector.ldd; \
+    ldd /usr/lib/postgresql/19/lib/pg_cron.so > /tmp/cron.ldd; \
+    ! grep -q 'not found' /tmp/cron.ldd; \
+    rm /tmp/vector.ldd /tmp/cron.ldd
+
+LABEL org.opencontainers.image.title="Standard PostgreSQL 19.0 with pgvector 0.8.7 and pg_cron 1.6.8"

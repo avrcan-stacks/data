@@ -6,8 +6,8 @@ services:
   postgres:
     build:
       context: .
-      dockerfile: Dockerfile.postgres
-    image: postgres-standard-local:16.16-bookworm-vector0.8.2-cron1.6.7
+      dockerfile: Dockerfile.postgres19
+    image: postgres-standard-local:19.0-bookworm-vector0.8.7-cron1.6.8
     platform: linux/amd64
     container_name: postgres
     restart: unless-stopped
@@ -45,7 +45,7 @@ services:
     shm_size: 1g
     volumes:
       - type: bind
-        source: /opt/stacks/data/postgres-standard/data
+        source: /opt/stacks/data/postgres-standard/data-pg19
         target: /var/lib/postgresql/data
         bind:
           create_host_path: false
@@ -73,8 +73,8 @@ services:
   immich-db:
     build:
       context: .
-      dockerfile: Dockerfile.immich-db
-    image: immich-db-local:16.16-bookworm-vector0.8.2-vchord1.1.1
+      dockerfile: Dockerfile.immich-db18
+    image: immich-db-local:18.7-bookworm-vector0.8.2-vchord1.1.1
     platform: linux/amd64
     container_name: immich-db
     restart: unless-stopped
@@ -103,7 +103,7 @@ services:
     shm_size: 1g
     volumes:
       - type: bind
-        source: /opt/stacks/data/immich-postgres/data
+        source: /opt/stacks/data/immich-postgres/data-pg18
         target: /var/lib/postgresql/data
         bind:
           create_host_path: false
