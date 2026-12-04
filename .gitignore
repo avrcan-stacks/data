@@ -19,3 +19,6 @@ tailscale-postgis-state/
 .DS_Store
 *~
 *.swp
+
+# Local VS Code workspaces
+*.code-workspace
