@@ -93,8 +93,11 @@ def main():
                 return docker('exec', name, 'psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-U',
                               'postgres', '-d', database, '-c', statement)
             for _ in range(60):
-                ready = subprocess.run(['docker', 'exec', name, 'pg_isready'], stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL)
+                # The image entrypoint also starts a transient postmaster
+                # during initialization. Wait for the final postgres PID 1.
+                ready = subprocess.run(['docker', 'exec', name, 'sh', '-ec',
+                                        'test "$(cat /proc/1/comm)" = postgres && pg_isready -q'],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if ready.returncode == 0:
                     break
                 time.sleep(1)

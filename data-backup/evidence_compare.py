@@ -144,3 +144,24 @@ def database_equal(expected, actual, major, query):
         if left[3] != right[3] and not default_acl_equal(left, right, query):
             return False
     return True
+
+
+def database_metadata_equal(name, expected, actual, query):
+    """Prove only explicit captured database defaults against catalog NULL."""
+    if expected == actual:
+        return True
+    if (not isinstance(expected, list) or not isinstance(actual, list)
+            or len(expected) != 11 or len(actual) != 11 or expected[:-1] != actual[:-1]
+            or not isinstance(expected[0], str) or not isinstance(expected[-1], list)
+            or not expected[-1] or not all(isinstance(entry, str) for entry in expected[-1])
+            or actual[-1] is not None):
+        return False
+    statement = f"""SELECT coalesce(jsonb_agg(jsonb_build_array(
+        pg_get_userbyid(datdba), datacl IS NULL,
+        (SELECT jsonb_agg(a::text ORDER BY a::text COLLATE "C")
+         FROM unnest(acldefault('d',datdba)) a)
+        )), '[]')::text FROM pg_database WHERE datname={_literal(name)}"""
+    try:
+        return query(statement) == [[expected[0], True, expected[-1]]]
+    except Exception:
+        return False

@@ -1,0 +1,31 @@
+ARG POSTGIS_BASE=postgis-local:16-bookworm-postgis3-cron-vchord1.1.1
+FROM ${POSTGIS_BASE}
+
+ARG TARGETARCH
+RUN --mount=type=secret,id=pgdg_ca,required=true,mode=0444 set -eux; \
+    test "${TARGETARCH:-amd64}" = amd64; \
+    test "$(dpkg --print-architecture)" = amd64; \
+    . /etc/os-release; \
+    test "$VERSION_CODENAME" = bookworm; \
+    postgres --version | grep -Eq ' 16[.]'; \
+    package_version=3.6.2+dfsg-1.pgdg12+1; \
+    pgdg_key=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc; \
+    test -s "$pgdg_key"; \
+    printf 'deb [arch=amd64 signed-by=%s] https://apt-archive.postgresql.org/pub/repos/apt bookworm-pgdg-archive main\n' \
+        "$pgdg_key" > /tmp/pgdg-recovery.list; \
+    apt-get -o Acquire::https::CaInfo=/run/secrets/pgdg_ca -o Dir::Etc::sourcelist=/tmp/pgdg-recovery.list -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update; \
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::CaInfo=/run/secrets/pgdg_ca -o Dir::Etc::sourcelist=/tmp/pgdg-recovery.list \
+        -o Dir::Etc::sourceparts=- install -y --allow-downgrades --no-install-recommends \
+        "postgresql-16-postgis-3=$package_version" \
+        "postgresql-16-postgis-3-scripts=$package_version"; \
+    for package in postgresql-16-postgis-3 postgresql-16-postgis-3-scripts; do \
+        test "$(dpkg-query -W -f='${Version}' "$package")" = "$package_version"; \
+    done; \
+    for name in postgis postgis_topology postgis_tiger_geocoder; do \
+        test "$(sed -n "s/^default_version *= *'\([^']*\)'$/\1/p" \
+            "$(pg_config --sharedir)/extension/$name.control")" = 3.6.2; \
+    done; \
+    ldd "$(pg_config --pkglibdir)/postgis-3.so" > /tmp/recovery-libraries; \
+    ! grep -F 'not found' /tmp/recovery-libraries; \
+    rm -f /tmp/pgdg-recovery.list /tmp/recovery-libraries; \
+    rm -rf /var/lib/apt/lists/*
