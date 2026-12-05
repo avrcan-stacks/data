@@ -187,6 +187,12 @@ def toc_matches(target, dump):
             'acl_on_conflicting_signature': sorted(acl & CONFLICTING)}
 
 
+class SpatialProbeError(recovery.RecoveryError):
+    def __init__(self, detail):
+        super().__init__('spatial diagnostic probe failed')
+        self.detail = detail
+
+
 def table_signal(query, schema, table):
     qualified = f'{recovery.identifier(schema)}.{recovery.identifier(table)}'
     return query(f"""
@@ -196,8 +202,9 @@ def table_signal(query, schema, table):
     """)
 
 
-def spatial_signals(query):
-    columns = query(SPATIAL_COLUMNS)
+def spatial_signals(catalog_query, data_query):
+    columns = catalog_query(SPATIAL_COLUMNS)
+    failed = []
     data = {}
     for col in columns:
         if col['relkind'] not in ('r', 'p', 'm'):
@@ -205,16 +212,27 @@ def spatial_signals(query):
         schema, table, column = (col[key] for key in ('nspname', 'relname', 'attname'))
         qualified = f'{recovery.identifier(schema)}.{recovery.identifier(table)}'
         identifier = recovery.identifier(column)
-        data[schema, table, column] = query(f"""
-            SELECT jsonb_build_array(count(*), count(geom), encode(sha256(convert_to(
-              coalesce(string_agg(geom, ':' ORDER BY geom COLLATE "C"), ''),'UTF8')),'hex'))::text
-            FROM (SELECT encode(public.ST_AsEWKB({identifier}::public.geometry), 'hex') AS geom
-                  FROM {qualified}) spatial_values
-        """)
-    config = {(schema, table): table_signal(query, schema, table)
-              for _, schema, table, _ in query(CONFIG_TABLES)}
-    srid = table_signal(query, 'public', 'spatial_ref_sys')
-    return columns, data, config, srid
+        try:
+            data[schema, table, column] = data_query(f"""
+                SELECT jsonb_build_array(count(*), count(geom), encode(sha256(convert_to(
+                  coalesce(string_agg(geom, ':' ORDER BY geom COLLATE "C"), ''),'UTF8')),'hex'))::text
+                FROM (SELECT encode(public.ST_AsEWKB({identifier}::public.geometry), 'hex') AS geom
+                      FROM {qualified}) spatial_values
+            """)
+        except SpatialProbeError as exc:
+            failed.append({'probe': 'spatial_column_data', **exc.detail})
+    config = {}
+    for extension, schema, table, _ in catalog_query(CONFIG_TABLES):
+        try:
+            config[schema, table] = table_signal(data_query, schema, table)
+        except SpatialProbeError as exc:
+            failed.append({'probe': 'extension_configuration_data', 'extension': extension, **exc.detail})
+    try:
+        srid = table_signal(data_query, 'public', 'spatial_ref_sys')
+    except SpatialProbeError as exc:
+        failed.append({'probe': 'spatial_reference_data', **exc.detail})
+        srid = None
+    return {'columns': columns, 'data': data, 'config': config, 'srid': srid, 'failed': failed}
 
 
 def copy_stopped_cluster(source, destination, state):
@@ -248,17 +266,20 @@ def privilege_delta(before, after):
     }
 
 
-def alter_extension(target, name, extension, state):
-    statement = (f'ALTER EXTENSION {recovery.identifier(extension)} '
-                 f'UPDATE TO {recovery.literal(NEW_VERSION)}')
-    command = ['docker', 'exec', target.name, 'psql', '-X', '-w', '-q', '-v', 'ON_ERROR_STOP=1',
-               '-U', target.bootstrap, '-d', capture.database_arg(name), '-c', statement]
+def diagnostic_psql(target, name, statement, state, *, read_only=False):
+    if read_only:
+        statement = ("BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
+                     "SET LOCAL standard_conforming_strings=on; SET LOCAL statement_timeout='2min'; "
+                     + statement)
+    command = ['docker', 'exec', target.name, 'psql', '-X', '-w', '-qAt', '-v', 'ON_ERROR_STOP=1',
+               '-v', 'VERBOSITY=verbose', '-U', target.bootstrap,
+               '-d', capture.database_arg(name), '-c', statement]
     with tempfile.TemporaryFile(dir=state) as errors:
         result = capacity.run(command, [target.storage, state], reserve=target.reserve,
-                              stdout=subprocess.DEVNULL, stderr=errors)
+                              stdout=subprocess.PIPE if read_only else subprocess.DEVNULL, stderr=errors)
         if result.returncode == 0:
-            return None
-        detail = {'classification': 'unclassified_upgrade_error', 'exit_status': result.returncode}
+            return (json.loads(result.stdout) if read_only else None), None
+        detail = {'classification': 'unclassified_psql_error', 'exit_status': result.returncode}
         errors.seek(0)
         for _ in range(512):
             line = errors.readline(8193)
@@ -266,12 +287,35 @@ def alter_extension(target, name, extension, state):
                 break
             if line.startswith(b'ERROR:'):
                 reason = line[6:].decode('utf-8', errors='replace').strip()
+                sqlstate, separator, message = reason.partition(': ')
+                if separator and len(sqlstate) == 5 and sqlstate.isascii() and sqlstate.isalnum():
+                    detail['sqlstate'] = sqlstate
+                    reason = message
                 detail['classification'] = postgres_error(reason)
                 identity = historical_object(reason)
                 if identity:
                     detail['object'] = identity
                 break
-        return detail
+        return None, detail
+
+
+def alter_extension(target, name, extension, state):
+    statement = (f'ALTER EXTENSION {recovery.identifier(extension)} '
+                 f'UPDATE TO {recovery.literal(NEW_VERSION)}')
+    return diagnostic_psql(target, name, statement, state)[1]
+
+
+def spatial_data_query(target, name, state, statement):
+    data, error = diagnostic_psql(target, name, statement, state, read_only=True)
+    if error:
+        raise SpatialProbeError(error)
+    return data
+
+
+def spatial_comparison(before, after, key, probe):
+    if any(failure['probe'] == probe for phase in (before, after) for failure in phase['failed']):
+        return 'NOT TESTED'
+    return before[key] == after[key]
 
 
 def rehearse_upgrade(source, db, scratch, state, image, old_objects, old_spatial, old_evidence):
@@ -302,14 +346,18 @@ def rehearse_upgrade(source, db, scratch, state, image, old_objects, old_spatial
                 stage = 'post_upgrade_validation'
                 updated = version_paths(query)
                 post = evidence.database(query, db['extensions'])
-                spatial = spatial_signals(query)
+                def data_query(statement):
+                    return spatial_data_query(clone, name, state, statement)
+                spatial = spatial_signals(query, data_query)
                 return {
                     'status': 'EXECUTED', 'versions': updated,
                     'all_requested_versions_match': all(updated[ext]['installed'] == NEW_VERSION for ext in upgrades),
-                    'spatial_column_catalog_match': old_spatial[0] == spatial[0],
-                    'spatial_data_match': old_spatial[1] == spatial[1],
-                    'extension_config_data_match': old_spatial[2] == spatial[2],
-                    'spatial_ref_sys_match': old_spatial[3] == spatial[3],
+                    'spatial_column_catalog_match': old_spatial['columns'] == spatial['columns'],
+                    'spatial_data_match': spatial_comparison(old_spatial, spatial, 'data', 'spatial_column_data'),
+                    'extension_config_data_match': spatial_comparison(old_spatial, spatial, 'config',
+                                                                      'extension_configuration_data'),
+                    'spatial_ref_sys_match': spatial_comparison(old_spatial, spatial, 'srid', 'spatial_reference_data'),
+                    'spatial_probes_failed_after': spatial['failed'],
                     'samples_match': old_evidence['samples'] == post['samples'],
                     'privileges': privilege_delta(old_objects, post['objects']),
                     'functions': function_summary(query),
@@ -326,12 +374,15 @@ def inspect_matched(target, db, scratch, state, image):
     def query(statement):
         return query_json(target, db['name'], statement)
     details = {'versions': version_paths(query), 'functions': function_summary(query), 'spatial': spatial_summary(query)}
-    old_spatial = spatial_signals(query)
+    def data_query(statement):
+        return spatial_data_query(target, db['name'], state, statement)
+    old_spatial = spatial_signals(query, data_query)
     old_evidence = evidence.database(query, db['extensions'])
     details['spatial'].update({
-        'spatial_ref_sys_rows': old_spatial[3][0],
-        'configuration_rows': sum(value[0] for value in old_spatial[2].values()),
-        'physical_spatial_columns_checked': len(old_spatial[1]),
+        'spatial_ref_sys_rows': old_spatial['srid'][0] if old_spatial['srid'] else 'NOT TESTED',
+        'configuration_rows': sum(value[0] for value in old_spatial['config'].values()),
+        'physical_spatial_columns_checked': len(old_spatial['data']),
+        'probes_failed': old_spatial['failed'],
     })
     details['upgrade'] = rehearse_upgrade(target, db, scratch, state, image,
                                           old_evidence['objects'], old_spatial, old_evidence)
