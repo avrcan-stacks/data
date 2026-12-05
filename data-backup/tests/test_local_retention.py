@@ -16,6 +16,8 @@ class LocalRetentionTests(unittest.TestCase):
         capture.write_json(stage / 'SHA256SUMS.json', capture.manifest(stage))
         capture.write_json(stage / 'CAPTURE_COMPLETE', {})
         capture.write_json(stage / 'OFFSITE_COMPLETE', {'archive': f'data-daily-202501{day:02d}T000000Z', 'local_stage': str(stage)})
+        for marker in ('SHA256SUMS.json', 'CAPTURE_COMPLETE', 'OFFSITE_COMPLETE'):
+            (stage / marker).chmod(0o600)
         return stage
 
     def test_removes_only_old_successes(self):
@@ -23,7 +25,7 @@ class LocalRetentionTests(unittest.TestCase):
             root = Path(tmp)
             stages = [self.make_success(root, n) for n in range(1, 6)]
             (root / 'historical').mkdir()
-            (root / 'capture-failed').mkdir()
+            (root / 'capture-failed').mkdir(mode=0o700)
             removed = retention.local(root, stages[-1])
             self.assertEqual(set(removed), {'capture-1', 'capture-2'})
             self.assertTrue((root / 'historical').exists())
@@ -72,6 +74,7 @@ class LocalWorkflowTests(unittest.TestCase):
             for day, path in enumerate(old, 1):
                 (path / 'OFFSITE_COMPLETE').unlink()
                 capture.write_json(path / 'OFFSITE_COMPLETE', mark(path, day))
+                (path / 'OFFSITE_COMPLETE').chmod(0o600)
             failed = stage_root / 'capture-failed'
             failed.mkdir(mode=0o700)
             failed.joinpath('partial').write_text('synthetic')
@@ -86,3 +89,52 @@ class LocalWorkflowTests(unittest.TestCase):
             self.assertEqual([False, False, True, True], [entry.exists() for entry in old])
             self.assertTrue(new.is_dir() and failed.is_dir())
             self.assertTrue((root / 'state/verified-archives/data-daily-20250105T000000Z.json').is_file())
+
+
+class RetentionBoundaryTests(unittest.TestCase):
+    make_success = LocalRetentionTests.make_success
+
+    def test_nested_mount_fifo_and_symlink_are_rejected(self):
+        import os
+        for kind in ('mount', 'fifo', 'symlink'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stages = [self.make_success(root, n) for n in range(1, 5)]
+                old = stages[0]
+                mounted = old / 'nested'
+                actual_mount_id = retention.mount_id
+                def mount(fd):
+                    if os.readlink(f'/proc/self/fd/{fd}') == str(mounted):
+                        return actual_mount_id(fd) + 1
+                    return actual_mount_id(fd)
+                if kind == 'mount':
+                    mounted.mkdir()
+                elif kind == 'fifo':
+                    (old / 'OFFSITE_COMPLETE').unlink()
+                    os.mkfifo(old / 'OFFSITE_COMPLETE', 0o600)
+                else:
+                    mounted.symlink_to(root)
+                with mock.patch.object(retention, 'mount_id', side_effect=mount):
+                    with self.assertRaises((retention.RetentionError, OSError)):
+                        retention.local(root, stages[-1])
+                self.assertTrue(all(stage.is_dir() for stage in stages))
+
+    def test_interrupted_cleanup_resumes_only_in_quarantine(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stages = [self.make_success(root, n) for n in range(1, 5)]
+            actual_entries = retention.entries
+            def interrupted(fd, mount, *, delete=False):
+                if delete:
+                    os.unlink('data', dir_fd=fd)
+                    raise InterruptedError('disposable loss during removal')
+                return actual_entries(fd, mount, delete=delete)
+            with mock.patch.object(retention, 'entries', side_effect=interrupted):
+                with self.assertRaises(InterruptedError):
+                    retention.local(root, stages[-1])
+            self.assertFalse(stages[0].exists())
+            self.assertEqual(2, len(list((root / retention.TRASH).iterdir())))
+            self.assertEqual([], retention.local(root, stages[-1]))
+            self.assertTrue(all(stage.is_dir() for stage in stages[1:]))
+            self.assertEqual([], list((root / retention.TRASH).iterdir()))

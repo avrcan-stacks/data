@@ -6,12 +6,13 @@ import fcntl
 import json
 import os
 import re
+import signal
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 import capture
+import capacity
 
 REPOSITORY = 'ssh://storagebox/./backups/postgres/repository'
 REPOSITORY_ID = '0d89819fb0aa07c6adc1583c0f0696955391535a536b6645141b9bc10ce1b86b'
@@ -36,13 +37,6 @@ def repository_id(repo, env):
         return info['repository']['id']
     except (ValueError, KeyError) as exc:
         raise OffsiteError('invalid Borg repository information') from exc
-
-def archive_info(target, env):
-    try:
-        return json.loads(borg(['info', '--json', target], env))['archives'][0]
-    except (ValueError, KeyError, IndexError) as exc:
-        raise OffsiteError('invalid archive information') from exc
-
 
 def production_env():
     env = {key: value for key, value in os.environ.items() if not key.startswith('BORG_')}
@@ -69,7 +63,34 @@ def remote_space():
     return int(match[1]) * 1024**2
 
 
-def archive(stage, scratch, repository, expected_id, env, now=None):
+def bound(action, target, repository_id, env, cwd, reserve, archive_id=None):
+    command = [sys.executable, str(Path(__file__).with_name('borg_bound.py').resolve()),
+               action, target, repository_id, '--reserve', str(reserve)]
+    if target.startswith(REPOSITORY + '::'):
+        command.extend(('--encryption', 'repokey-blake2'))
+    if archive_id is not None:
+        command.extend(('--archive-id', archive_id))
+    result = capacity.run(command, [cwd], reserve=reserve, cwd=cwd, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        # Only the worker's fixed diagnostic strings are allowed into journal or email.
+        diagnostic = result.stderr.decode(errors='replace').strip().splitlines()
+        reason = diagnostic[-1] if diagnostic else ''
+        if reason not in ('repository identity mismatch', 'verified archive ID changed',
+                          'unexpected repository encryption mode', 'unsupported Borg client version',
+                          'insufficient storage capacity above configured reserve'):
+            reason = f'locked Borg {action} failed (exit {result.returncode})'
+        raise OffsiteError(reason)
+    try:
+        return json.loads(result.stdout)
+    except ValueError as exc:
+        raise OffsiteError('invalid locked Borg operation receipt') from exc
+
+
+
+def archive(stage, scratch, repository, expected_id, env, now=None, reserve=None):
+    if reserve is None:
+        reserve = capacity.configured_reserve() if repository == REPOSITORY else 0
     if stage.is_symlink():
         raise OffsiteError('stage must not be a symlink')
     stage = stage.resolve(strict=True)
@@ -79,34 +100,36 @@ def archive(stage, scratch, repository, expected_id, env, now=None):
     if repository_id(repository, env) != expected_id:
         raise OffsiteError('repository identity mismatch')
     stage_bytes = sum(p.stat().st_size for p in stage.rglob('*') if p.is_file())
-    if shutil.disk_usage(scratch).free < stage_bytes:
-        raise OffsiteError('insufficient readback capacity')
+    capacity.require(reserve, (stage, 0), (scratch, stage_bytes))
     remote_free = None
     if repository == REPOSITORY:
         remote_free = remote_space()
-        reserve = int(os.environ.get('DATA_BACKUP_REMOTE_RESERVE_BYTES', 20 * 1024**3))
-        if reserve < 0 or remote_free < stage_bytes + reserve:
+        remote_reserve = int(os.environ.get('DATA_BACKUP_REMOTE_RESERVE_BYTES', 20 * 1024**3))
+        if remote_reserve < 0 or remote_free < stage_bytes + remote_reserve:
             raise OffsiteError('insufficient remote capacity')
     if now is None:
         now = dt.datetime.now(dt.timezone.utc)
     name = 'data-daily-' + now.strftime('%Y%m%dT%H%M%SZ')
     target = repository + '::' + name
-    # Identity was checked immediately before this first write. Nonzero includes warnings.
-    borg(['create', '--compression', 'zstd,3', target, '.'], env, cwd=stage)
+    created = bound('create', target, expected_id, env, stage, reserve)
     # Read back every archive member; list/check alone is insufficient to validate content.
     with tempfile.TemporaryDirectory(prefix='data-daily-readback-', dir=scratch) as temporary:
-        borg(['extract', target], env, cwd=temporary)
         restored = Path(temporary)
+        readback = bound('extract', target, expected_id, env, restored, reserve, created['id'])
         if not (restored / 'CAPTURE_COMPLETE').is_file():
             raise OffsiteError('readback missing capture marker')
         capture.verify(restored)
         for marker in ('SHA256SUMS.json', 'CAPTURE_COMPLETE'):
             if (stage / marker).read_bytes() != (restored / marker).read_bytes():
                 raise OffsiteError('readback metadata differs from source')
-    info = archive_info(target, env)
-    return {'event': 'offsite_readback_verified', 'archive': name, 'repository_id': expected_id,
-            'archive_id': info['id'], 'manifest_sha256': capture.sha256(stage / 'SHA256SUMS.json'),
-            'uncompressed_archive_bytes': info['stats']['original_size'],
+    if readback['id'] != created['id']:
+        raise OffsiteError('locked readback receipt differs from created archive')
+    inventory = json.loads((stage / 'inventory.json').read_text())
+    peak = max(2 * sum(db['size'] for db in cluster['databases'] if db['allow_connections'])
+               + capacity.GIB for cluster in inventory.values())
+    return {'restore_peak_bytes': peak, 'event': 'offsite_readback_verified', 'archive': name, 'repository_id': expected_id,
+            'archive_id': readback['id'], 'manifest_sha256': capture.sha256(stage / 'SHA256SUMS.json'),
+            'uncompressed_archive_bytes': readback['original_size'],
             'remote_free_bytes_before_upload': remote_free}
 
 
@@ -132,4 +155,7 @@ def main():
     return 0
 
 if __name__ == '__main__':
+    def terminate(_signal, _frame):
+        raise OffsiteError('offsite readback interrupted')
+    signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())

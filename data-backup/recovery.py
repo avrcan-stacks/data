@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -16,6 +15,7 @@ import time
 import uuid
 
 import backup
+import capacity
 import capture
 import evidence
 import offsite
@@ -31,9 +31,16 @@ class RecoveryError(RuntimeError):
     pass
 
 
-def docker(*args, stdin=None):
-    process = subprocess.run(['docker', *args], input=stdin, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, check=False)
+def docker(*args, stdin=None, storage=None, reserve=0):
+    command = ['docker', *args]
+    if storage is None:
+        process = subprocess.run(command, input=stdin, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, check=False)
+    else:
+        process = capacity.run(command, [storage], reserve=reserve, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE,
+                               stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                               input_bytes=stdin)
     if process.returncode:
         # Docker/PostgreSQL diagnostics can include SQL or restored row values.
         operation = args[3 if args[1:2] == ('-i',) else 2] if args[0] == 'exec' else args[0]
@@ -79,13 +86,15 @@ def tablespace_sql(source, metadata):
 
 
 class Cluster:
-    def __init__(self, name, bootstrap):
+    def __init__(self, name, bootstrap, storage=None, reserve=0):
         self.name = name
         self.bootstrap = bootstrap
         self.maintenance = 'postgres'
+        self.storage = storage
+        self.reserve = reserve
 
     def execute(self, *args, stdin=None):
-        return docker('exec', *(['-i'] if stdin is not None else []), self.name, *args, stdin=stdin)
+        return docker('exec', *(['-i'] if stdin is not None else []), self.name, *args, stdin=stdin, storage=self.storage, reserve=self.reserve)
 
     def query(self, database, statement):
         return self.execute('psql', '-X', '-w', '-qAt', '-v', 'ON_ERROR_STOP=1', '-U',
@@ -114,37 +123,48 @@ class Cluster:
 
     def restore(self, dump):
         with dump.open('rb') as stream:
-            outcome = subprocess.run(
+            outcome = capacity.run(
                 ['docker', 'exec', '-i', self.name, 'pg_restore', '-w', '--exit-on-error',
                  '--create', '--clean', '--if-exists', '-U', self.bootstrap, '-d', self.maintenance],
-                stdin=stream, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                [self.storage], reserve=self.reserve, stdin=stream,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if outcome.returncode:
             raise RecoveryError(f'pg_restore failed (exit {outcome.returncode}, dump {dump.name})')
 
 
 @contextmanager
-def isolated(image, bootstrap):
+def isolated(image, bootstrap, storage=None, reserve=0):
     if not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
         raise RecoveryError('restore image must be an approved local image ID')
     nonce = uuid.uuid4().hex
     name = 'data-backup-recovery-' + nonce
     # Reserve the name first and only clean up by the ID returned by docker.
+    mount = []
+    if storage is not None:
+        storage = storage.resolve(strict=True)
+        if any(c in str(storage) for c in (':', ',', '\n')):
+            raise RecoveryError('unsupported disposable storage path')
+        mount = ['--mount', f'type=bind,src={storage},dst=/tmp,bind-propagation=rprivate']
     container_id = docker('create', '--pull=never', '--name', name, '--network=none',
                           '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=postgres',
                           '--env=PGHOST=/tmp', '--env=LC_ALL=C.UTF-8',
-                          '--entrypoint=sleep', image, 'infinity').decode().strip()
+                          *mount, '--entrypoint=sleep', image, 'infinity').decode().strip()
     if not re.fullmatch(r'[a-f0-9]{64}', container_id):
         raise RecoveryError('invalid verification container ID')
     try:
         config = json.loads(docker('inspect', container_id))[0]
         host = config['HostConfig']
-        if (host['NetworkMode'] != 'none' or host['Privileged'] or host['PortBindings']
-                or any(m['Type'] != 'volume' or m.get('Name', '') in ('', None)
-                       for m in config['Mounts']) or host['Binds'] or host.get('Mounts')
+        binds = [m for m in config['Mounts'] if m['Type'] == 'bind']
+        expected = [] if storage is None else [(str(storage), '/tmp', 'rprivate')]
+        actual = [(m['Source'], m['Destination'], m['Propagation']) for m in binds]
+        if (actual != expected or host['NetworkMode'] != 'none' or host['Privileged'] or host['PortBindings']
+                or any(m['Type'] not in ('bind', 'volume') or
+                       (m['Type'] == 'volume' and not m.get('Name')) for m in config['Mounts'])
+                or host['Binds']
                 or set(config.get('NetworkSettings', {}).get('Networks', {})) - {'none'}):
             raise RecoveryError('restore environment is not isolated')
         docker('start', container_id)
-        instance = Cluster(container_id, bootstrap)
+        instance = Cluster(container_id, bootstrap, storage, reserve)
         instance.execute('initdb', '-D', '/tmp/recovery-pgdata', '-U', instance.bootstrap,
                          '--auth-local=trust', '--auth-host=reject', '--no-instructions')
         yield instance
@@ -157,7 +177,7 @@ def compare(expected, actual, label):
         raise RecoveryError(f'restored {label} differs from captured evidence')
 
 
-def restore_cluster(path, metadata, major, image):
+def restore_cluster(path, metadata, major, image, storage, reserve):
     databases = [d for d in metadata['databases'] if d['allow_connections']]
     names = {d['name'] for d in databases}
     if len(names) != len(databases) or names != metadata['database_metadata'].keys():
@@ -170,12 +190,13 @@ def restore_cluster(path, metadata, major, image):
     extensions = {e['name'] for d in databases for e in d['extensions']}
     preload = [e for e in ('pg_cron','vchord') if e in extensions]
     bootstrap = metadata['roles']['bootstrap']
-    with isolated(image, bootstrap) as target:
+    capacity.require(reserve, (storage, restore_estimate(metadata)))
+    # This empty bind is private to the verifier, inside the root-only scratch
+    # parent. The sticky mode lets the unprivileged PostgreSQL user initialize it.
+    storage.chmod(0o1777)
+    with isolated(image, bootstrap, storage, reserve) as target:
         maintenance = 'verify_' + uuid.uuid4().hex
         cron_db = next(iter(sorted(cron_names)), maintenance)
-        available = int(target.execute('df', '-Pk', '/tmp').decode().splitlines()[-1].split()[3]) * 1024
-        if available < 2 * sum(db['size'] for db in databases) + 1024**3:
-            raise RecoveryError('insufficient isolated PostgreSQL storage')
         target.start(cron_db, preload)
         target.execute('createdb', '-w', '-U', target.bootstrap, maintenance)
         target.maintenance = maintenance
@@ -230,21 +251,24 @@ def restore_cluster(path, metadata, major, image):
     return len(databases)
 
 
-def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUSTERS, images=IMAGES):
+def restore_estimate(metadata):
+    return 2 * sum(db['size'] for db in metadata['databases'] if db['allow_connections']) + capacity.GIB
+
+
+def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUSTERS, images=IMAGES, reserve=0):
     if offsite.repository_id(repository, env) != expected_id:
         raise RecoveryError('repository identity mismatch')
     archive = state['archive']
     if not valid_daily(archive) or state['repository_id'] != expected_id:
         raise RecoveryError('invalid successful backup record')
     location = repository + '::' + archive
-    info = offsite.archive_info(location, env)
-    if info['id'] != state['archive_id']:
-        raise RecoveryError('verified archive ID changed')
-    if shutil.disk_usage(scratch).free < info['stats']['original_size']:
-        raise RecoveryError('insufficient extraction capacity')
+    capacity.require(reserve, (scratch, state['uncompressed_archive_bytes']),
+                     (scratch, state['restore_peak_bytes']))
     with tempfile.TemporaryDirectory(prefix='data-recovery-', dir=scratch) as temporary:
         root = Path(temporary)
-        offsite.borg(['extract', location], env, cwd=root)
+        extracted = offsite.bound('extract', location, expected_id, env, root, reserve, state['archive_id'])
+        if extracted['id'] != state['archive_id']:
+            raise RecoveryError('verified archive ID changed')
         capture.verify(root)
         if not (root / 'CAPTURE_COMPLETE').is_file():
             raise RecoveryError('archive has no capture completion marker')
@@ -253,8 +277,11 @@ def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUST
         inventory = json.loads((root / 'inventory.json').read_text())
         if set(inventory) != {name for name, _ in clusters}:
             raise RecoveryError('archive does not contain every configured cluster')
-        count = sum(restore_cluster(root / name, inventory[name], major, images[name]) for name, major in clusters)
-    return {'archive': archive, 'archive_id': info['id'], 'database_count': count}
+        count = 0
+        for name, major in clusters:
+            with tempfile.TemporaryDirectory(prefix='data-recovery-db-', dir=scratch) as pgdata:
+                count += restore_cluster(root / name, inventory[name], major, images[name], Path(pgdata), reserve)
+    return {'archive': archive, 'archive_id': extracted['id'], 'database_count': count}
 
 
 def main():
@@ -272,7 +299,7 @@ def main():
         if set(images) != set(IMAGES):
             raise RecoveryError('recovery image configuration must cover all three clusters')
         return recover(state, args.scratch, offsite.REPOSITORY, offsite.REPOSITORY_ID,
-                       offsite.production_env(), images=images)
+                       offsite.production_env(), images=images, reserve=capacity.configured_reserve())
     return backup.run_job('restore', args.lock_file, args.state_dir, execute)
 
 

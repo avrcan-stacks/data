@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the actual monthly verifier on all three supported versions."""
 import datetime as dt
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -28,6 +29,8 @@ def main():
         for image, major in IMAGES:
             name = f'data-backup-synth-{runid}-source-{major}'
             args = ['-c', "listen_addresses="]
+            if major == 18:
+                args += ['-c', 'shared_preload_libraries=vchord']
             if major in (16, 19):
                 args += ['-c', 'shared_preload_libraries=pg_cron', '-c', 'cron.launch_active_jobs=off',
                          '-c', 'cron.database_name=synthetic_db']
@@ -61,7 +64,18 @@ def main():
                  GRANT USAGE ON SCHEMA synthetic TO synthetic_reader;
                  GRANT SELECT (label) ON synthetic.items TO synthetic_reader;
                  RESET ROLE; REVOKE CONNECT ON DATABASE synthetic_db FROM PUBLIC;
-                 GRANT CONNECT ON DATABASE synthetic_db TO synthetic_reader;""")
+                 GRANT CONNECT ON DATABASE synthetic_db TO synthetic_reader;
+                 ALTER TABLE synthetic.items ENABLE ROW LEVEL SECURITY;
+                 ALTER TABLE synthetic.items FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY reader_policy ON synthetic.items FOR SELECT TO synthetic_reader USING (id > 1);""")
+            if major == 16:
+                sql('synthetic_db', '''CREATE SCHEMA spatial; CREATE EXTENSION postgis WITH SCHEMA spatial;
+                    CREATE TABLE synthetic.locations(id int primary key, geom spatial.geometry(Point,4326));
+                    INSERT INTO synthetic.locations VALUES (1,spatial.ST_SetSRID(spatial.ST_MakePoint(1,2),4326));''')
+            if major == 18:
+                sql('synthetic_db', '''CREATE EXTENSION vector; CREATE EXTENSION vchord;
+                    CREATE TABLE synthetic.embeddings(id int primary key, v public.vector(3));
+                    INSERT INTO synthetic.embeddings VALUES (1,'[1,2,3]');''')
             if major in (16,19):
                 sql('synthetic_db', """CREATE EXTENSION pg_cron; SELECT cron.schedule('test-never-run', '1 second',
                     $$INSERT INTO synthetic.items VALUES (4,'job ran')$$)""")
@@ -69,6 +83,17 @@ def main():
         with tempfile.TemporaryDirectory(prefix='data-recovery-synthetic-') as tmp:
             root = Path(tmp)
             stage = capture.capture(root / 'captures', 0)
+            inventory = json.loads((stage / 'inventory.json').read_text())
+            for name, major in names:
+                db = next(db for db in inventory[name]['databases'] if db['name'] == 'synthetic_db')
+                extensions = {ext['name']: ext for ext in db['extensions']}
+                assert any(row[0] == 'policy' and 'reader_policy' in row[1] for row in db['evidence']['objects'])
+                assert any(row[0] == 'relation' and row[1] == 'synthetic.items'
+                           and ':true:true' in row[4] for row in db['evidence']['objects'])
+                if major == 16:
+                    assert extensions['postgis']['schema'] == 'spatial' and extensions['postgis']['version']
+                if major == 18:
+                    assert extensions['vector']['version'] and extensions['vchord']['version']
             env = dict(os.environ, BORG_PASSPHRASE='synthetic-repository-only', BORG_CACHE_DIR=str(root / 'cache'), BORG_CONFIG_DIR=str(root / 'config'),
                        BORG_SECURITY_DIR=str(root / 'security'), BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes')
             repo = str(root / 'repository')
@@ -96,4 +121,10 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as exc:
+        # Commands in this fixture handle only synthetic data.
+        if exc.stderr:
+            sys.stderr.write(exc.stderr.decode(errors='replace'))
+        raise

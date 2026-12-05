@@ -44,3 +44,24 @@ class MonitorTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MonitorExecutionFailureTests(unittest.TestCase):
+    def test_bad_configuration_and_missing_storage_send_once(self):
+        import os
+        for reason in ('configuration', 'missing-storage'):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = ['monitor.py', '--state-dir', str(root), '--storage', str(root / 'missing'),
+                        '--recipient', 'synthetic@example.test']
+                env = {'DATA_BACKUP_LOCAL_WARNING_BYTES': 'invalid' if reason == 'configuration' else '0'}
+                with mock.patch.object(sys, 'argv', args), mock.patch.dict(os.environ, env), \
+                     mock.patch.object(monitor.backup, 'notify', side_effect=RuntimeError('synthetic offline')) as send, \
+                     contextlib.redirect_stderr(io.StringIO()) as output:
+                    self.assertEqual(1, monitor.main())
+                send.assert_called_once()
+                event = json.loads(output.getvalue())
+                self.assertEqual('monitor_failed', event['event'])
+                self.assertFalse(event['notification_sent'])
+                self.assertIn('notification_error', event)
+                self.assertEqual(event, json.loads((root / 'last-monitor-failure.json').read_text()))

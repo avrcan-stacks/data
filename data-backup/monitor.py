@@ -64,29 +64,44 @@ def assess(state, storage, warning_bytes, now=None):
         issues.append({'type': 'remote_capacity_warning', 'free_bytes_at_last_upload': remote_bytes})
     return issues
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--state-dir', type=Path, required=True)
-    p.add_argument('--storage', type=Path, required=True)
-    p.add_argument('--warning-bytes', type=int, default=backup.configured_bytes('DATA_BACKUP_LOCAL_WARNING_BYTES', 150 * 1024**3))
-    p.add_argument('--recipient', default=os.environ.get('DATA_BACKUP_EMAIL', ''))
-    args = p.parse_args()
-    if args.warning_bytes < 0:
-        p.error('warning threshold must be nonnegative')
+def alert(recipient, result, detail):
     try:
-        issues = assess(args.state_dir, args.storage, args.warning_bytes)
-        result = {'event': 'monitor_alert' if issues else 'monitor_ok', 'issues': issues}
-        if issues:
-            try:
-                result['notification_sent'] = backup.notify(args.recipient, json.dumps(issues))
-            except (OSError, ValueError, RuntimeError) as exc:
-                result['notification_sent'] = False
-                result['notification_error'] = str(exc)
-        print(json.dumps(result, sort_keys=True))
-        return 1 if issues else 0
+        result['notification_sent'] = backup.notify(recipient, detail)
+    except (OSError, ValueError, RuntimeError) as exc:
+        result['notification_sent'] = False
+        result['notification_error'] = str(exc)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--state-dir', type=Path, required=True)
+    parser.add_argument('--storage', type=Path, required=True)
+    parser.add_argument('--warning-bytes', type=int)
+    parser.add_argument('--recipient', default=os.environ.get('DATA_BACKUP_EMAIL', ''))
+    args = parser.parse_args()
+    try:
+        warning = args.warning_bytes
+        if warning is None:
+            warning = backup.configured_bytes('DATA_BACKUP_LOCAL_WARNING_BYTES', 150 * 1024**3)
+        if warning < 0:
+            raise ValueError('warning threshold must be nonnegative')
+        issues = assess(args.state_dir, args.storage, warning)
     except (OSError, ValueError) as exc:
-        print(json.dumps({'event': 'monitor_failed', 'error': str(exc)}), file=sys.stderr)
+        result = {'event': 'monitor_failed', 'at': backup.utcnow(), 'error': str(exc)}
+        alert(args.recipient, result, str(exc))
+        try:
+            backup.private_directory(args.state_dir)
+            backup.atomic_json(args.state_dir / 'last-monitor-failure.json', result)
+        except (OSError, RuntimeError) as state_error:
+            result['state_error'] = type(state_error).__name__
+        print(json.dumps(result, sort_keys=True), file=sys.stderr)
         return 1
+    result = {'event': 'monitor_alert' if issues else 'monitor_ok', 'issues': issues}
+    if issues:
+        alert(args.recipient, result, json.dumps(issues))
+    print(json.dumps(result, sort_keys=True))
+    return 1 if issues else 0
+
 
 if __name__ == '__main__':
     sys.exit(main())

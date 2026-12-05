@@ -15,6 +15,20 @@ SELECT json_build_object(
 )::text
 """
 
+# This digest is compared in memory. It includes password and role-setting
+# changes without storing the catalog's password hashes in recovery evidence.
+RECONCILE = """
+SELECT to_json(encode(sha256(convert_to(jsonb_build_array(
+ (SELECT jsonb_agg(to_jsonb(d) - ARRAY['datfrozenxid','datminmxid'] ORDER BY oid) FROM pg_database d),
+ (SELECT jsonb_agg(to_jsonb(r) ORDER BY oid) FROM pg_authid r),
+ (SELECT jsonb_agg(to_jsonb(m) ORDER BY roleid,member,grantor) FROM pg_auth_members m),
+ (SELECT jsonb_agg(to_jsonb(s) ORDER BY setdatabase,setrole) FROM pg_db_role_setting s),
+ (SELECT jsonb_agg(to_jsonb(p) ORDER BY parname) FROM pg_parameter_acl p),
+ (SELECT jsonb_agg(jsonb_build_array(to_jsonb(t),pg_tablespace_location(oid)) ORDER BY oid)
+  FROM pg_tablespace t)
+)::text,'UTF8')),'hex'))::text
+"""
+
 DATABASES = """
 SELECT coalesce(jsonb_object_agg(datname, jsonb_build_array(
  pg_get_userbyid(datdba), datistemplate, datallowconn, datconnlimit,
@@ -39,7 +53,7 @@ WITH namespaces AS (
 ), objects(kind, name, owner, acl, extra) AS (
  SELECT 'schema', quote_ident(nspname), nspowner, nspacl, NULL::text FROM namespaces
  UNION ALL SELECT 'relation', format('%I.%I', nspname, relname), relowner, relacl,
-   concat_ws(':', relkind, relpersistence, (SELECT spcname FROM pg_tablespace WHERE oid=reltablespace))
+   concat_ws(':', relkind, relpersistence, relrowsecurity::text, relforcerowsecurity::text, (SELECT spcname FROM pg_tablespace WHERE oid=reltablespace))
    FROM pg_class JOIN namespaces n ON n.oid=relnamespace
    WHERE relkind IN ('r','p','v','m','S','f','i','I')
  UNION ALL SELECT 'column', format('%I.%I.%I', nspname, relname, attname), relowner, attacl,
@@ -65,6 +79,13 @@ WITH namespaces AS (
  UNION ALL SELECT 'trigger', format('%I.%I:%I',nspname,relname,tgname),relowner,NULL,pg_get_triggerdef(t.oid)
    FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN namespaces n ON n.oid=c.relnamespace
    WHERE NOT tgisinternal
+ UNION ALL SELECT 'policy', format('%I.%I:%I',nspname,relname,polname),relowner,NULL,
+   jsonb_build_array(polcmd,polpermissive,
+      (SELECT jsonb_agg(CASE WHEN role=0 THEN 'PUBLIC' ELSE pg_get_userbyid(role) END
+                        ORDER BY CASE WHEN role=0 THEN 'PUBLIC' ELSE pg_get_userbyid(role) END COLLATE "C")
+         FROM unnest(polroles) role),
+      pg_get_expr(polqual,polrelid),pg_get_expr(polwithcheck,polrelid))::text
+   FROM pg_policy JOIN pg_class c ON c.oid=polrelid JOIN namespaces n ON n.oid=c.relnamespace
  UNION ALL SELECT 'default_acl', format('%I:%s:%s',pg_get_userbyid(defaclrole),
     coalesce((SELECT nspname FROM namespaces WHERE oid=defaclnamespace), ''),defaclobjtype),
     defaclrole, defaclacl, NULL FROM pg_default_acl

@@ -13,8 +13,10 @@ import time
 import tempfile
 from contextlib import contextmanager
 import stat
+import signal
 import shutil
 import capture
+import capacity
 import offsite
 import retention
 
@@ -143,12 +145,12 @@ def main():
     p.add_argument('--recipient', default=os.environ.get('DATA_BACKUP_EMAIL', ''))
     args = p.parse_args()
     def execute():
-        reserve = configured_bytes('DATA_BACKUP_LOCAL_RESERVE_BYTES', 80 * 1024**3)
+        reserve = capacity.configured_reserve()
         private_directory(args.scratch)
-        stage = capture.capture(args.staging_root, reserve)
+        stage = capture.capture(args.staging_root, reserve, args.scratch)
         atomic_json(args.state_dir / 'last-local-success.json', {'at': utcnow(), 'local_stage': str(stage)})
         result = offsite.archive(stage, args.scratch, offsite.REPOSITORY,
-                                 offsite.REPOSITORY_ID, offsite.production_env())
+                                 offsite.REPOSITORY_ID, offsite.production_env(), reserve=reserve)
         inventory = json.loads((stage / 'inventory.json').read_text())
         result.update(
             database_count=sum(db['allow_connections'] for value in inventory.values() for db in value['databases']),
@@ -171,4 +173,7 @@ def main():
 
 
 if __name__ == '__main__':
+    def terminate(_signal, _frame):
+        raise RuntimeError('backup interrupted')
+    signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())

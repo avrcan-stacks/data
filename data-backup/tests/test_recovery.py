@@ -23,12 +23,14 @@ GRANT CREATE ON TABLESPACE "weird name" TO reader;
 
     def test_archive_id_mismatch_stops_before_extraction(self):
         with mock.patch.object(recovery.offsite, 'repository_id', return_value='repo'), \
-             mock.patch.object(recovery.offsite, 'archive_info', return_value={'id': 'changed'}), \
-             mock.patch.object(recovery.offsite, 'borg') as borg:
-            with self.assertRaisesRegex(recovery.RecoveryError, 'ID changed'):
+             mock.patch.object(recovery.offsite, 'bound', side_effect=recovery.offsite.OffsiteError('verified archive ID changed')) as bound, \
+             mock.patch.object(recovery, 'restore_cluster') as restore:
+            with self.assertRaisesRegex(recovery.offsite.OffsiteError, 'ID changed'):
                 recovery.recover({'archive': 'data-daily-20250101T000000Z', 'archive_id': 'verified',
-                                  'repository_id': 'repo'}, Path('/tmp'), '/fixture', 'repo', {})
-            borg.assert_not_called()
+                                  'repository_id': 'repo', 'restore_peak_bytes': 0,
+                                  'uncompressed_archive_bytes': 0}, Path('/tmp'), '/fixture', 'repo', {})
+            self.assertEqual('verified', bound.call_args.args[-1])
+            restore.assert_not_called()
 
     def test_failed_restore_container_is_removed_by_id(self):
         ident = '0' * 64

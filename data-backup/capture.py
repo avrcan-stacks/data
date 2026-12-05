@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import re
 import select
 import subprocess
@@ -16,11 +15,12 @@ import sys
 import tempfile
 from urllib.parse import quote
 import evidence
+import capacity
 
 CLUSTERS = (("postgres", 19), ("postgis", 16), ("immich-db", 18))
 DISCOVERY = """SELECT json_build_object(
  'server_version_num', current_setting('server_version_num')::int,
- 'databases', (SELECT json_agg(json_build_object('name',datname,'allow_connections',datallowconn,
+ 'databases', (SELECT json_agg(json_build_object('name',datname,'oid',oid,'allow_connections',datallowconn,
   'is_template',datistemplate,'size',pg_database_size(oid)) ORDER BY datname) FROM pg_database),
  'tablespaces', (SELECT json_agg(json_build_object('name',spcname,'location',pg_tablespace_location(oid)) ORDER BY spcname) FROM pg_tablespace)
 )::text"""
@@ -29,13 +29,17 @@ EXTENSIONS = "SELECT coalesce(json_agg(json_build_object('name',extname,'version
 class CaptureError(Exception):
     pass
 
-def docker(container, script, *args, stdout=subprocess.PIPE, stdin=None):
+def docker(container, script, *args, stdout=subprocess.PIPE, stdin=None, storage=None, reserve=0):
     # Do not log stderr: server diagnostics can contain sensitive object names.
     command = ["docker", "exec"]
     if stdin is not None:
         command.append("-i")
     command += [container, "sh", "-c", script, "backup", *args]
-    result = subprocess.run(command, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, check=False)
+    kwargs = {'stdin': stdin, 'stdout': stdout, 'stderr': subprocess.PIPE}
+    if storage is None:
+        result = subprocess.run(command, **kwargs, check=False)
+    else:
+        result = capacity.run(command, [storage], reserve=reserve, **kwargs)
     if result.returncode:
         raise CaptureError(f"{container}: command failed (exit {result.returncode})")
     return result.stdout
@@ -116,7 +120,7 @@ def verify(stage):
     if not isinstance(expected, dict) or not expected or manifest(stage) != expected:
         raise CaptureError('manifest mismatch')
 
-def capture(root, reserve_bytes):
+def capture(root, reserve_bytes, scratch=None):
     os.umask(0o077)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink() or root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077:
@@ -124,6 +128,7 @@ def capture(root, reserve_bytes):
     stage = Path(tempfile.mkdtemp(prefix='capture-', dir=root))
     try:
         inventory = {}
+        reconciled = {}
         total = 0
         for container, major in CLUSTERS:
             for tool in ('pg_dump', 'pg_dumpall', 'pg_restore'):
@@ -131,6 +136,7 @@ def capture(root, reserve_bytes):
                 match = re.search(r'\b(\d+)\.[0-9]+', version)
                 if not match or int(match[1]) != major:
                     raise CaptureError(f'{container}: incompatible {tool}')
+            reconciled[container] = sql(container, 'postgres', evidence.RECONCILE)
             found = sql(container, 'postgres', DISCOVERY)
             if found['server_version_num'] // 10000 != major:
                 raise CaptureError(f'{container}: unexpected server major')
@@ -150,24 +156,31 @@ def capture(root, reserve_bytes):
                     total += int(entry['size'])
             found['excluded'] = excluded
             inventory[container] = found
-        if shutil.disk_usage(root).free < total + reserve_bytes:
-            raise CaptureError('insufficient local staging capacity')
+        # Logical output can be larger than its on-disk input. Budget a second
+        # copy on the readback filesystem, including when both paths share it.
+        estimate = max(64 * 1024**2, 2 * total)
+        demand = [(root, estimate)]
+        if scratch is not None:
+            demand.append((scratch, estimate))
+        capacity.require(reserve_bytes, *demand)
+        writer = {'storage': stage, 'reserve': reserve_bytes}
         for container, _ in CLUSTERS:
             cluster = stage / container
             cluster.mkdir(mode=0o700)
             with (cluster / 'globals.sql').open('xb') as f:
-                docker(container, 'exec pg_dumpall -U "$POSTGRES_USER" --globals-only', stdout=f)
+                docker(container, 'exec pg_dumpall -U "$POSTGRES_USER" --globals-only', stdout=f, **writer)
             if (cluster / 'globals.sql').stat().st_size == 0:
                 raise CaptureError(f'{container}: empty globals')
             with (cluster / 'roles.sql').open('xb') as f:
-                docker(container, 'exec pg_dumpall -w -U "$POSTGRES_USER" --roles-only --quote-all-identifiers', stdout=f)
+                docker(container, 'exec pg_dumpall -w -U "$POSTGRES_USER" --roles-only --quote-all-identifiers', stdout=f, **writer)
             with (cluster / 'tablespaces.sql').open('xb') as f:
-                docker(container, 'exec pg_dumpall -w -U "$POSTGRES_USER" --tablespaces-only', stdout=f)
+                docker(container, 'exec pg_dumpall -w -U "$POSTGRES_USER" --tablespaces-only', stdout=f, **writer)
             for key, statement in (('roles', evidence.ROLES), ('database_metadata', evidence.DATABASES),
                                    ('tablespace_metadata', evidence.TABLESPACES)):
                 inventory[container][key] = sql(container, 'postgres', statement)
             dbs = [x for x in inventory[container]['databases'] if x['allow_connections']]
             for index, db in enumerate(dbs):
+                capacity.require(reserve_bytes, (stage, 0))
                 name = db['name']
                 db['file'] = f'db-{index:04d}.dump'
                 path = cluster / db['file']
@@ -176,7 +189,7 @@ def capture(root, reserve_bytes):
                     db['evidence'] = evidence.database(query, db['extensions'])
                     with path.open('xb') as f:
                         docker(container, 'exec pg_dump -U "$POSTGRES_USER" -w -Fc --create --snapshot="$2" --lock-wait-timeout=30s -d "$1"',
-                               database_arg(name), token, stdout=f)
+                               database_arg(name), token, stdout=f, **writer)
                 if path.stat().st_size == 0:
                     raise CaptureError(f'{container}: empty dump')
                 with path.open('rb') as f:
@@ -184,11 +197,10 @@ def capture(root, reserve_bytes):
                         raise CaptureError(f'{container}: dump has no table of contents')
                 with path.open('rb') as f:
                     docker(container, 'exec pg_restore --file=/dev/null', stdin=f)
-            after = sql(container, 'postgres', DISCOVERY)
-            before_names = {(x['name'], x['allow_connections']) for x in inventory[container]['databases']}
-            after_names = {(x['name'], x['allow_connections']) for x in after['databases']}
-            if before_names != after_names:
-                raise CaptureError(f'{container}: database inventory changed during capture')
+        for container, _ in CLUSTERS:
+            if sql(container, 'postgres', evidence.RECONCILE) != reconciled[container]:
+                raise CaptureError(f'{container}: database or global role inventory changed during capture')
+        capacity.require(reserve_bytes, (stage, 0))
         write_json(stage / 'inventory.json', inventory)
         checksums = manifest(stage)
         for filename in checksums:
@@ -196,6 +208,7 @@ def capture(root, reserve_bytes):
                 os.fsync(file.fileno())
         write_json(stage / 'SHA256SUMS.json', checksums)
         verify(stage)
+        capacity.require(reserve_bytes, (stage, 0))
         # This marker certifies capture only, not Borg upload or recovery.
         write_json(stage / '.capture-complete.tmp', {'at': dt.datetime.now(dt.timezone.utc).isoformat()})
         os.replace(stage / '.capture-complete.tmp', stage / 'CAPTURE_COMPLETE')

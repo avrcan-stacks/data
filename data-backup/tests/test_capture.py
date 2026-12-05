@@ -30,7 +30,7 @@ def discovery(container, database, query):
         {'name': 'test weird / db', 'allow_connections': True, 'is_template': False, 'size': 1}], 'tablespaces': []}
 
 
-def docker(container, script, *args, stdout=None, stdin=None):
+def docker(container, script, *args, stdout=None, stdin=None, **_kwargs):
     if '--version' in script:
         return ('tool ' + str(dict(capture.CLUSTERS)[container]) + '.1').encode()
     if stdout is not None:
@@ -95,6 +95,19 @@ class CaptureTests(unittest.TestCase):
     def test_insufficient_capacity(self):
         with self.assertRaises(capture.CaptureError):
             capture.capture(self.root, 10**30)
+        self.assertFalse(any(self.root.rglob('CAPTURE_COMPLETE')))
+
+    def test_role_or_database_identity_change_invalidates_stage(self):
+        calls = {}
+        def changed(container, database, query):
+            if query == evidence.RECONCILE:
+                index = calls.get(container, 0)
+                calls[container] = index + 1
+                return f'catalog signature {index}'
+            return discovery(container, database, query)
+        with mock.patch.object(capture, 'sql', side_effect=changed):
+            with self.assertRaisesRegex(capture.CaptureError, 'inventory changed'):
+                capture.capture(self.root, 0)
         self.assertFalse(any(self.root.rglob('CAPTURE_COMPLETE')))
 
     def test_version_mismatch(self):

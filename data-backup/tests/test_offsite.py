@@ -60,3 +60,38 @@ class RemoteCapacityTests(unittest.TestCase):
                 b'borg 1.2.0', b'{"encryption":{"mode":"none"},"repository":{"id":"fixture"}}']):
             with self.assertRaisesRegex(offsite.OffsiteError, 'encryption'):
                 offsite.repository_id(offsite.REPOSITORY, {})
+
+
+class LockedIdentityTests(unittest.TestCase):
+    def test_locked_create_and_extract_reject_changed_identities(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / 'stage'
+            stage.mkdir()
+            (stage / 'synthetic').write_text('fixture')
+            extracted = root / 'extracted'
+            extracted.mkdir()
+            env = dict(os.environ, BORG_CACHE_DIR=str(root / 'cache'), BORG_CONFIG_DIR=str(root / 'config'),
+                       BORG_SECURITY_DIR=str(root / 'security'), BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes')
+            repo = str(root / 'repository')
+            def borg(*args):
+                return subprocess.run(['borg', *args], env=env, check=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, cwd=stage).stdout
+            borg('init', '--encryption=none', repo)
+            expected = offsite.repository_id(repo, env)
+            archive = 'data-daily-20250101T000000Z'
+            target = f'{repo}::{archive}'
+            with self.assertRaisesRegex(offsite.OffsiteError, 'repository identity mismatch'):
+                offsite.bound('create', target, '0' * 64, env, stage, 0)
+            self.assertEqual([], json.loads(borg('list', '--json', repo))['archives'])
+            original = offsite.bound('create', target, expected, env, stage, 0)
+            borg('rename', target, 'preserved-fixture')
+            (stage / 'synthetic').write_text('replacement content')
+            replacement = offsite.bound('create', target, expected, env, stage, 0)
+            self.assertNotEqual(original['id'], replacement['id'])
+            with self.assertRaisesRegex(offsite.OffsiteError, 'verified archive ID changed'):
+                offsite.bound('extract', target, expected, env, extracted, 0, original['id'])
+            self.assertEqual([], list(extracted.iterdir()))
+            with self.assertRaisesRegex(offsite.OffsiteError, 'repository identity mismatch'):
+                offsite.bound('extract', target, '0' * 64, env, extracted, 0, replacement['id'])
+            self.assertEqual([], list(extracted.iterdir()))
