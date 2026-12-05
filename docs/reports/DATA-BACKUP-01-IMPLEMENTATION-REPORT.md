@@ -1,73 +1,116 @@
 # DATA-BACKUP-01 implementation report
 
-Status: **HOLD — incomplete; do not install, activate, or deploy.**
+**IMPLEMENTATION COMPLETE — PENDING REVIEW AND CI**
 
-## Baseline and production safety
+Authorization and decision record: [avrcan-stacks/data Issue #2](https://github.com/avrcan-stacks/data/issues/2).
 
-Issue #2 and its Q-01–Q-26 decisions were read; it had no comments. Verified GitHub main and local `origin/main`: `219a1a9547823e230516dedcbe91dc1035b7e974`. The pre-existing isolated worktree `/tmp/data-backup-01-worktree` is on `feature/data-backup-01`; the baseline is unchanged. The production checkout was at `bc191c45f0fbe06de1e4485b8ed6ebe30c1a185b`, one commit behind, with modifications to `docker-compose.yml` and `docker-compose.local.yml`. It was not switched, reset, pulled, stashed, or edited. Implementation SHA: **not available; implementation incomplete**. Any intermediate commit must not be mistaken for an implementation-complete commit.
+- Branch: `feature/data-backup-01`
+- Verified baseline: `219a1a9547823e230516dedcbe91dc1035b7e974`
+- Resumed WIP: `09813822abcba6941b211101b5872013aaca1889`
+- Implementation SHA: `3f07023eaac7449f26cf36c0e9dd98de4f1644f4`. This report is committed separately so it can record the exact implementation SHA.
 
-No production backup, production dry-run, production-data restore, Borg operation on the production repository, production prune, systemd installation, timer activation, credential rotation, production database modification, container restart, push, PR, merge, or deployment was performed. Synthetic tests created new containers with `--network=none` and tmpfs PGDATA, and removed those generated containers; they did not attach production volumes or networks.
+| Work package | Local commit | Status |
+| --- | --- | --- |
+| WP-01 Automated recovery verification | `c7b96439b5a15fe868419861ce71c1d32a9c13e1` | Implemented and exercised end to end using three compatible versions. |
+| WP-02 Retention | `3f8253efa9d12b84617907ec9229aa55025d1810` | Implemented, disabled in production by default, and tested through actual disposable deletion and rollback. |
+| WP-03 Monitoring and systemd | `9184481662e29dc438850b6b9e56ee3756829fb3` | Implemented. Static and application-level tests passed. Runtime manager validation is defined in hosted CI. |
+| WP-04 Documentation and acceptance | `3f07023eaac7449f26cf36c0e9dd98de4f1644f4` | Runbook complete and final local commands passed. |
 
-## Work delivered in this iteration
+## Local evidence and hosted checks
 
-- `data-backup/capture.py`: experimental local discovery, version checks, global role dump, per-database logical dumps, extensions and tablespaces inventory, `pg_restore --list`, manifest, capacity estimate, retained failure staging, local completion marker.
-- `data-backup/offsite.py`, `backup.py`: experimental Borg identity check, zstd archive, extraction and checksum comparison, locking, last-success status and configurable email failure notification. Success is not a recovery claim.
-- `data-backup/integrity.py`: shared-lock weekly integrity-check command. It has not been run on production.
-- `data-backup/retention_plan.py`: disposable-local-only, ID-checked, read-only Borg retention planning. No production pruning or local retention is implemented.
-- `data-backup/systemd/`: daily and weekly service/timer definitions, not installed or enabled. `data-backup.env.example` contains a recipient key only.
-- `data-backup/tests/`: mocked failure injection, disposable Borg repositories and an optional network-isolated synthetic three-version PostgreSQL test.
-- `.github/workflows/data-backup.yml`: CI for compile and synthetic tests; no production credentials/access. `data-backup/README.md` documents status and risks.
+| Exact command | Observed result |
+| --- | --- |
+| `python3 -m unittest discover -s data-backup/tests -v` | 36 passed, 0 failed in 11.390 seconds, including the original 21 tests. |
+| `python3 data-backup/tests/synthetic_postgres.py` | Three version-specific smoke checks passed on PostgreSQL 16, 18 and 19. |
+| `python3 data-backup/tests/synthetic_recovery.py` | Passed one encrypted Borg end-to-end scenario spanning all three versions and nine restored databases. Borg integrity check, globals, membership grantors, database and object owners/ACLs, schemas, extension versions, mapped tablespaces and representative data passed. Stored cron job definitions were restored with scheduling disabled, and data still matched after allowing time for a fixture job to run if enabled. A changed receipt fingerprint failed as expected. |
+| `systemd-analyze verify data-backup/systemd/*.service data-backup/systemd/*.timer` | Exit 0. Static verification emitted 260 sandbox connection denials and one warning in the host's snapd unit. No runtime manager validation claim. |
+| `systemd-analyze calendar '*-*-* 03:00:00 UTC'`, `systemd-analyze calendar 'Sun *-*-* 05:00:00 UTC'`, `systemd-analyze calendar '*-*-01 07:00:00 UTC'` | Each parsed successfully and reported the intended UTC occurrences. |
+| `bash -n data-backup/tests/systemd-ci.sh`, `python3 -m compileall -q data-backup`, `git diff --check` | Exit 0. |
+| `systemctl --user show-environment` | Exit 1: `Failed to connect to bus: Operation not permitted`. The sandbox PID 1 was `codex-linux-san`. No local systemd service or timer was started. |
+| `command -v shellcheck` | Exit 1. Hosted CI installs ShellCheck and validates the disposable Bash runner. |
 
-## Decision traceability (partial)
+The guarded prune used real deletion within an exclusive transaction on a disposable mixed Borg repository. Verification preserved all 13 synthetic historic names and IDs, confirmed all four retention tiers, rejected a different repository ID and invalid candidates, and rolled back an interrupted deletion. Local retention exercised the daily job's success path and kept three complete sets while preserving failed staging. A failed daily run never entered cleanup. Test email used synthetic executables or mocks.
 
-| Decisions | Current evidence and remaining work |
-|---|---|
-| Q-01 | Daily 03:00 UTC timer exists; uninstalled. |
-| Q-02–Q-04 | Three-version discovery and dumps implemented and exercised with synthetic containers; full production configuration compatibility and completeness review pending. |
-| Q-05 | `pg_dumpall --globals-only` implemented. Restore of globals, ownership and ACL equivalence is not implemented or validated. |
-| Q-06 | No production downtime or production operation performed. |
-| Q-07–Q-08 | Fixed repository and ID, zstd,3, BORG_PASSCOMMAND and SSH BatchMode in experimental offsite path; tested only against disposable local Borg. |
-| Q-09–Q-12 | Policy passed to read-only disposable-local Borg planner; production retention implementation and validation remain incomplete. |
-| Q-13 | Disposable test with 13 synthetic historic archives shows names and IDs unchanged by dry-run; production archive identifiers were not inspected in this work. |
-| Q-14 | Last-three local retention not implemented. |
-| Q-15 | SHA-256 manifest and readback verification implemented; synthetic tests only. |
-| Q-16 | Integrity command and weekly timer implemented; no production check, last-success tracking or complete failure-notification integration. |
-| Q-17 | Monthly isolated restore verification not implemented. Basic synthetic restores do not meet this decision. |
-| Q-18 | Daily and weekly systemd units exist; monthly units missing; none installed. |
-| Q-19 | Backup, offsite and integrity commands use the same supplied flock path; restore and retention locking not implemented. |
-| Q-20 | Commands emit JSON on stdout/stderr for journald when run as services; operational monitoring and missed-execution detection incomplete. |
-| Q-21 | Backup failure notification supports configurable recipient and detects sendmail failure; integrity/restore notification and delivery configuration remain incomplete. |
-| Q-22 | Daily/weekly timers set `Persistent=true`. Lock-conflicted runs fail without an automatic retry. |
-| Q-23 | Archive prefix `data-daily-` implemented. |
-| Q-24 | Disposable planner restricts Borg matching to the namespace; production pruning implementation remains disabled. |
-| Q-25 | No credential read for reporting, rotation, or modification. Exposure and custody risks remain open. |
-| Q-26 | WAL/PITR not implemented; daily backups do not guarantee bounded RPO or cross-database atomic consistency. |
+Local totals are 36 unit and integration test cases and four Docker scenarios (three version smoke checks and one cross-version recovery scenario), all passed. GitHub-hosted CI is **pending**. The workflow adds ShellCheck, static unit verification, an isolated systemd fixture for catch-up, lock retry and failure propagation, and the synthetic Docker recovery suite. No implementation blocker remains. Production-data recoverability and the real Storage Box path have separate acceptance gates.
 
-## Actual checks
+## Decision traceability
 
-- `python3 -m unittest discover -s data-backup/tests -v`: **21 tests passed** in 10.545 seconds, including synthetic unit and Borg integration tests.
-- `python3 data-backup/tests/synthetic_postgres.py`: PostgreSQL 19, 16 and 18 each passed a network-isolated synthetic dump/restore and one-row check. Roles, ownership, permissions, cron behavior, tablespaces and production datasets were not verified.
-- Disposable Borg test: 13 synthetic historical plus nine daily archives; dry-run left all archive names and IDs unchanged. Separate disposable Borg test created and read back an archive, checked SHA-256, and rejected an incorrect ID. Exit code 1 warning handling was mocked.
-- `systemd-analyze verify data-backup/systemd/*.service data-backup/systemd/*.timer` exited 0 but printed repeated `connect() failed: Operation not permitted` and an unrelated host snapd `RestartMode` warning; unit verification is therefore limited. No unit was installed.
-- GitHub-hosted CI is configured and **pending**, not passed. ShellCheck is unavailable locally; code is Python rather than shell.
+| Decision | Implementation | Test evidence and status | Remaining release gate |
+| --- | --- | --- | --- |
+| Q-01 Daily 03:00 UTC | `data-backup.timer` | Calendar verification and unit assertions passed. Implemented. | Review, hosted runtime and activation. |
+| Q-02 PostgreSQL 19 databases | `capture.py`, `recovery.py` | Discovery and real 19 recovery passed. Implemented. | Confirm live database coverage. |
+| Q-03 PostGIS 16 databases | `capture.py`, `recovery.py` | Discovery and real 16 recovery passed. Implemented. | Confirm live coverage and investigate any strict PostGIS errors. |
+| Q-04 Immich PostgreSQL 18 databases | `capture.py`, `recovery.py` | Discovery and real 18 recovery passed. Implemented. | Confirm live coverage. Immich media is outside this database backup. |
+| Q-05 Globals and privileges | `capture.py`, `evidence.py`, `recovery.py` | Roles, memberships, owners and database/schema/column ACL checks passed. Implemented. | Live isolated recovery. |
+| Q-06 Production uptime | `capture.py`, `RUNBOOK.md` | Online logical capture only. Production checkout and services were untouched in implementation. Implemented. | Review first-backup performance. |
+| Q-07 Existing Borg repository | `offsite.py`, `guarded_prune.py` | Exact-ID and version/encryption rejection tested. Implemented. | Validate actual repository ID, access and custody under separate authorization. |
+| Q-08 zstd,3 | `offsite.py` | Real compressed create and readback passed. Implemented. | First authorized archive. |
+| Q-09 Seven daily | `guarded_prune.py` | UTC tier and real prune tests passed. Implemented, disabled in production. | Separate retention activation. |
+| Q-10 Four weekly | `guarded_prune.py` | Four week buckets validated. Implemented, disabled in production. | Separate retention activation. |
+| Q-11 Twelve monthly | `guarded_prune.py` | Twelve month buckets validated. Implemented, disabled in production. | Separate retention activation. |
+| Q-12 Three yearly | `guarded_prune.py` | Three year buckets validated. Implemented, disabled in production. | Separate retention activation. |
+| Q-13 Keep 13 historical archives indefinitely | `guarded_prune.py`, `RUNBOOK.md` | All 13 synthetic IDs preserved by actual deletion and rollback. Missing/changed IDs stop deletion. Implemented. | Independently reconcile and approve the actual 13-name/ID inventory. |
+| Q-14 Keep three successful local sets | `backup.py`, `retention.py` | Actual local deletion, failed-run guard, failed staging and unrelated directory preservation passed. Implemented, disabled by default. | Separately authorize the local option. |
+| Q-15 SHA-256 every backup | `capture.py`, `offsite.py`, `recovery.py` | Stage tampering and receipt mismatch rejected. Full readback passed. Implemented. | First authorized archive. |
+| Q-16 Weekly Borg verification | `integrity.py`, integrity service/timer | Real encrypted disposable integrity check passed. Schedule parsed. Implemented. | Hosted runtime and eventual separately authorized live check. |
+| Q-17 Monthly isolated recovery | `recovery.py`, restore service/timer | Nine synthetic restores passed with tablespaces and cron isolation. Cleanup and error tests passed. Implemented. | Hosted runtime and separately authorized production-data recovery verification. |
+| Q-18 Systemd timers | `data-backup/systemd/` | Static validation and calendar expressions passed locally. Implemented. | Hosted runtime and separate activation. |
+| Q-19 Shared flock | `backup.py`, integrity, restore and retention entry points | Contention returns 75 before capture. Runtime retry fixture added. Implemented. | Hosted runtime. |
+| Q-20 Journald | `backup.py`, `monitor.py`, systemd services | Structured CLI state/failure results tested. Implemented. | Confirm journal and alert ingestion on activation. |
+| Q-21 Email failure notifications | `backup.py`, `monitor.py`, env example | Synthetic external transport submission and failed delivery reporting tested. Implemented. | Configure and confirm real recipient delivery. |
+| Q-22 Persistent catch-up | systemd timers, `tests/systemd-ci.sh` | Static `Persistent=true` verified. Implemented. | Hosted missed-trigger runtime test. |
+| Q-23 `data-daily-` prefix | `offsite.py`, `retention_plan.py` | Real archive naming, scope and malformed name tests passed. Implemented. | First authorized archive. |
+| Q-24 Prune only eligible daily archives | `guarded_prune.py` | Scoped real deletion, unexpected ID rejection and rollback passed. Implemented, disabled in production. | Approve reviewed production inventory and separately authorize pruning. |
+| Q-25 Passphrase rotation separate | `offsite.py`, `RUNBOOK.md` | Existing passcommand path configured. Tests used mock credentials only. Honored. | Resolve or explicitly accept past exposure and verify independent custody. |
+| Q-26 WAL/PITR future phase | `README.md`, `RUNBOOK.md` | Logical pipeline verified. Boundary honored. | No PITR or bounded-RPO guarantee. |
 
-## Remaining implementation blockers
+## Limits and production preservation
 
-The missing work is engineering work, not a pending owner approval: implement and validate the isolated monthly restore mechanism (including role/ACL/owner, extensions, tablespaces, representative data and prevention of all scheduled jobs), monthly units, production-safe historical-ID-guarded remote retention and last-three local retention, comprehensive monitoring of missed/failed executions and both verification timestamps, complete failure notifications, installation/recovery/rollback runbooks, and required end-to-end and failure-injection tests. Verify production fit without performing forbidden production operations. Address capture inventory races, secure staging and state path ownership/permissions, capacity and archive failure handling, and safe retry semantics in review. Complete decision traceability and final implementation commit only once all required work passes.
+Representative comparisons use deterministic prefixes of up to twelve ordinary user heaps per database, up to 16 rows per heap, plus catalog comparisons and a separate pg_cron job fingerprint where applicable. Evidence is not a full row-by-row or application certification. Catalog queries and each database dump use one exported snapshot per database. Cluster globals and databases span separate transactions. A daily backup targets approximately 24 hours under successful operation. Non-connectable databases other than the built-in `template0` fail the capture explicitly. No unsupported extension or failed strict restore is treated as an accepted recovery.
 
-## Production release gates
+Production before and after read-only verification showed HEAD `bc191c45f0fbe06de1e4485b8ed6ebe30c1a185b`, `main...origin/main [behind 1]`, and the same two locally modified Compose files. Both SHA-256 hashes matched.
 
-Independent review and green GitHub CI; verified retention namespace and historical archive protection; configured and tested email; independent recovery-key and passphrase custody; resolve or explicitly accept past passphrase-exposure risk; separately authorized live backup and isolated restore; separately authorized production activation. Append-only protection, single offsite repository, absent PITR and lack of cross-database atomicity remain documented risks. No successful recovery is claimed.
+- `docker-compose.yml`: `763e1a75563a5f66a1117c5273327652f5f06557b0a6bf671d8908d53e4b1995`
+- `docker-compose.local.yml`: `7d804b01b1e1fd751139e5fc751e231c1ec72152c2c54889794a7df77ebf4617`
 
-## Continuation after WIP commit e3eeade
+Production release gates are review, green hosted CI, confirmed email delivery, independent recovery-key and passphrase custody, explicit resolution or acceptance of exposure risk, first authorized live backup and isolated restore, and separate production activation and retention approvals. The Storage Box lacks append-only protection, remains a single offsite repository, and was not accessed in this implementation. No production backup, restore, Borg operation, pruning, credential change, timer activation, push, PR, merge or deployment occurred.
 
-Status remains **HOLD**. This section supersedes earlier statements that no local retention code or synthetic deletion test exists.
+## Changed paths from the verified baseline
 
-- `retention.py` implements an experimental local last-three helper. It checks private staging, success markers, duplicate names and every candidate manifest before any deletion; failed staging and unrelated historical directories are preserved. It is not connected to production scheduling or authorized production activation. A separate disposable-`/tmp` helper refuses the production repository ID and performs Borg prune only against a synthetic local repository.
-- The disposable mixed-repository test now performs actual pruning and compares every synthetic historical name and ID afterward. Local tests remove two of five synthetic completed sets, preserve three, failed staging and unrelated historical directories, and fail closed for an invalid or nonlatest run. These tests do not establish production historical-ID protection or concurrent production retention safety.
-- `monitor.py` evaluates local backup, offsite, integrity and restore success timestamps, failed execution status, and capacity. Backup and integrity now record success/failure status; an hourly monitoring unit and configurable notification path were added. Restore success/failure generation and complete independent alerting remain missing. Notification transport and its failures were mocked in tests.
-- `tests/synthetic_recovery.py` created isolated fresh synthetic sources and targets for PostgreSQL 16, 18 and 19; created and extracted a disposable Borg archive; restored globals and a database; and checked role restoration, database and table owners, connect/schema/table privileges, pgcrypto, a schema and three representative rows. All three versions passed. This is a synthetic rehearsal, not the monthly verifier. It does not cover custom tablespaces, `pg_cron`, all database variants, failure cleanup or production recovery.
-- `RECOVERY-DRAFT.md` records operational steps and unresolved installation, recovery and security prerequisites; it is not an approved or complete production runbook.
-- Latest `python3 -m unittest discover -s data-backup/tests -v`: **26 tests passed** in 12.701 seconds. This includes the original 21 tests. Static `systemd-analyze verify` returned 0, with 254 sandbox connection failures and one unrelated host snapd warning on stderr; this is not runtime validation. GitHub-hosted CI is pending.
-
-Outstanding implementation remains the actual monthly verifier and timer, safe tablespace mapping, pg_cron/scheduled-job suppression checks and full catalog/data comparisons; a production-safe remote historical-ID guard and lock/race handling; integration of local retention only after the current complete success; integrity/restore notification and state end-to-end coverage; full unattended monitoring and retry handling; completed production runbooks; and remaining synthetic end-to-end/failure tests. There is no external authorization blocker for this engineering work. Neither synthetic evidence nor static unit checks establish production recoverability or readiness.
+- `.github/workflows/data-backup.yml`
+- `data-backup/.gitignore`
+- `data-backup/README.md`
+- `data-backup/RUNBOOK.md`
+- `data-backup/backup.py`
+- `data-backup/capture.py`
+- `data-backup/data-backup.env.example`
+- `data-backup/evidence.py`
+- `data-backup/guarded_prune.py`
+- `data-backup/integrity.py`
+- `data-backup/monitor.py`
+- `data-backup/offsite.py`
+- `data-backup/recovery.py`
+- `data-backup/retention.py`
+- `data-backup/retention_plan.py`
+- `data-backup/systemd/data-backup-integrity.service`
+- `data-backup/systemd/data-backup-integrity.timer`
+- `data-backup/systemd/data-backup-monitor.service`
+- `data-backup/systemd/data-backup-monitor.timer`
+- `data-backup/systemd/data-backup-restore.service`
+- `data-backup/systemd/data-backup-restore.timer`
+- `data-backup/systemd/data-backup.service`
+- `data-backup/systemd/data-backup.timer`
+- `data-backup/tests/synthetic_postgres.py`
+- `data-backup/tests/synthetic_recovery.py`
+- `data-backup/tests/systemd-ci.sh`
+- `data-backup/tests/test_capture.py`
+- `data-backup/tests/test_execution.py`
+- `data-backup/tests/test_guarded_prune.py`
+- `data-backup/tests/test_integrity.py`
+- `data-backup/tests/test_local_retention.py`
+- `data-backup/tests/test_monitor.py`
+- `data-backup/tests/test_notifications.py`
+- `data-backup/tests/test_offsite.py`
+- `data-backup/tests/test_recovery.py`
+- `data-backup/tests/test_retention.py`
+- `docs/reports/DATA-BACKUP-01-IMPLEMENTATION-REPORT.md`
