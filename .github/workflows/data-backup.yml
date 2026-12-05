@@ -17,7 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Borg
-        run: sudo apt-get update && sudo apt-get install -y borgbackup=1.2.8-1 shellcheck
+        run: sudo apt-get update && sudo apt-get install -y borgbackup=1.2.8-1 shellcheck python3-venv
+      - name: Install pinned structural comparison parser
+        run: |
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/data-backup-venv"
+          "$RUNNER_TEMP/data-backup-venv/bin/pip" install -r data-backup/requirements-compare.txt
+          echo "$RUNNER_TEMP/data-backup-venv/bin" >> "$GITHUB_PATH"
       - name: Compile Python sources
         run: python3 -m compileall -q data-backup
       - name: Run synthetic tests
@@ -32,12 +37,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Borg
-        run: sudo apt-get update && sudo apt-get install -y borgbackup=1.2.8-1
+        run: sudo apt-get update && sudo apt-get install -y borgbackup=1.2.8-1 python3-venv
+      - name: Install pinned structural comparison parser
+        run: |
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/data-backup-venv"
+          "$RUNNER_TEMP/data-backup-venv/bin/pip" install -r data-backup/requirements-compare.txt
+          echo "$RUNNER_TEMP/data-backup-venv/bin" >> "$GITHUB_PATH"
       - name: Build version-compatible synthetic fixture images
         run: |
           docker build -f Dockerfile.postgres19 -t postgres-standard-local:19.0-bookworm-vector0.8.7-cron1.6.8 .
           docker build -f Dockerfile.postgis -t postgis-local:16-bookworm-postgis3-cron-vchord1.1.1 .
           docker build -f Dockerfile.immich-db18 -t immich-db-local:18.7-bookworm-vector0.8.2-vchord1.1.1 .
+      - name: Exercise representation comparisons on PostgreSQL 16, 18 and 19
+        run: python3 data-backup/tests/synthetic_evidence_compare.py
       - name: Exercise capture and selected database recovery
         run: python3 data-backup/tests/synthetic_postgres.py
       - name: Exercise full encrypted recovery as the unprivileged runner

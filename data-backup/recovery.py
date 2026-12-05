@@ -21,6 +21,7 @@ import capacity
 import capture
 import evidence
 import evidence_diff
+import evidence_compare
 import offsite
 from retention_plan import valid_daily
 
@@ -295,6 +296,13 @@ def compare(expected, actual, label, *, instance=None, database=None, category=N
 
 
 def compare_database_evidence(target, instance, major, db, actual, label, on_mismatch=None):
+    def query(statement):
+        prefix = ("BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
+                  "SET LOCAL standard_conforming_strings=on; ")
+        return json.loads(target.query(db['name'], prefix + statement))
+
+    if evidence_compare.database_equal(db['evidence'], actual, major, query):
+        return
     try:
         compare(db['evidence'], actual, label, instance=instance,
                 database=db['name'], category='database_evidence')
