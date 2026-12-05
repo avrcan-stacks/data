@@ -18,10 +18,11 @@ class ExecutionTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, str(ROOT / 'backup.py'), '--lock-file', str(lock_path),
                                          '--staging-root', str(root / 'staging'), '--scratch', str(root),
                                          '--state-dir', str(root / 'state')], capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 75)
             event = json.loads(result.stderr)
             self.assertEqual(event['event'], 'backup_failed')
             self.assertIn('lock', event['error'])
+            self.assertTrue(event['retryable_lock_contention'])
             self.assertFalse((root / 'staging').exists())
 
     def test_systemd_schedules_and_lock(self):
@@ -31,7 +32,13 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn('Persistent=true', daily)
         self.assertIn('OnCalendar=Sun *-*-* 05:00:00 UTC', weekly)
         self.assertIn('Persistent=true', weekly)
-        for unit in ('data-backup.service', 'data-backup-integrity.service'):
+        monthly = (ROOT / 'systemd/data-backup-restore.timer').read_text()
+        self.assertIn('OnCalendar=*-*-01 07:00:00 UTC', monthly)
+        self.assertIn('Persistent=true', monthly)
+        for unit in ('data-backup.service', 'data-backup-integrity.service', 'data-backup-restore.service'):
+            definition = (ROOT / 'systemd' / unit).read_text()
+            self.assertIn('Restart=on-failure', definition)
+            self.assertIn('RestartPreventExitStatus=1', definition)
             self.assertIn('--lock-file /run/lock/data-backup.lock', (ROOT / 'systemd' / unit).read_text())
 
 if __name__ == '__main__':

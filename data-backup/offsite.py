@@ -5,6 +5,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -46,6 +47,23 @@ def production_env():
     return env
 
 
+def remote_space():
+    try:
+        outcome = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+                                  '-o', 'ConnectTimeout=15', 'storagebox', 'df', '-m'],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=30, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise OffsiteError('remote capacity check timed out') from exc
+    rows = outcome.stdout.decode('ascii', errors='replace').splitlines()
+    if outcome.returncode or len(rows) != 2 or '1M-blocks' not in rows[0]:
+        raise OffsiteError('invalid remote capacity response')
+    match = re.fullmatch(r'\S+\s+\d+\s+\d+\s+(\d+)\s+\d+%\s+\S+', rows[1].strip())
+    if not match:
+        raise OffsiteError('invalid remote capacity fields')
+    return int(match[1]) * 1024**2
+
+
 def archive(stage, scratch, repository, expected_id, env, now=None):
     if stage.is_symlink():
         raise OffsiteError('stage must not be a symlink')
@@ -55,8 +73,15 @@ def archive(stage, scratch, repository, expected_id, env, now=None):
     capture.verify(stage)
     if repository_id(repository, env) != expected_id:
         raise OffsiteError('repository identity mismatch')
-    if shutil.disk_usage(scratch).free < sum(p.stat().st_size for p in stage.rglob('*') if p.is_file()):
+    stage_bytes = sum(p.stat().st_size for p in stage.rglob('*') if p.is_file())
+    if shutil.disk_usage(scratch).free < stage_bytes:
         raise OffsiteError('insufficient readback capacity')
+    remote_free = None
+    if repository == REPOSITORY:
+        remote_free = remote_space()
+        reserve = int(os.environ.get('DATA_BACKUP_REMOTE_RESERVE_BYTES', 20 * 1024**3))
+        if reserve < 0 or remote_free < stage_bytes + reserve:
+            raise OffsiteError('insufficient remote capacity')
     if now is None:
         now = dt.datetime.now(dt.timezone.utc)
     name = 'data-daily-' + now.strftime('%Y%m%dT%H%M%SZ')
@@ -76,7 +101,8 @@ def archive(stage, scratch, repository, expected_id, env, now=None):
     info = archive_info(target, env)
     return {'event': 'offsite_readback_verified', 'archive': name, 'repository_id': expected_id,
             'archive_id': info['id'], 'manifest_sha256': capture.sha256(stage / 'SHA256SUMS.json'),
-            'uncompressed_archive_bytes': info['stats']['original_size']}
+            'uncompressed_archive_bytes': info['stats']['original_size'],
+            'remote_free_bytes_before_upload': remote_free}
 
 
 def main():

@@ -5,6 +5,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import time
 import tempfile
 from contextlib import contextmanager
 import stat
+import shutil
 import capture
 import offsite
 import retention
@@ -19,11 +21,18 @@ import retention
 def notify(recipient, detail):
     if not recipient:
         return False
-    if '\n' in recipient or '\r' in recipient or recipient.startswith('-'):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+%-]*@[A-Za-z0-9.-]+', recipient):
         raise ValueError('invalid notification recipient')
     message = f'To: {recipient}\nSubject: DATA-BACKUP-01 failure\n\n{detail}\n'
-    result = subprocess.run(['/usr/sbin/sendmail', '-t'], input=message.encode(),
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    transport = Path(os.environ.get('DATA_BACKUP_SENDMAIL', '/usr/sbin/sendmail'))
+    if not transport.is_absolute():
+        raise ValueError('notification transport must be an absolute executable path')
+    try:
+        result = subprocess.run([str(transport), '-t'], input=message.encode(),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=45, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError('notification transport timed out') from exc
     if result.returncode:
         raise RuntimeError(f'notification failed (exit {result.returncode})')
     return True
@@ -33,6 +42,10 @@ def private_directory(path):
     metadata = path.lstat()
     if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
         raise RuntimeError('state or scratch directory must be private and owner controlled')
+
+
+class LockContention(RuntimeError):
+    pass
 
 
 @contextmanager
@@ -45,7 +58,7 @@ def shared_lock(path):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError('another backup operation holds the lock') from exc
+            raise LockContention('another backup operation holds the lock') from exc
         yield
 
 
@@ -97,7 +110,8 @@ def run_job(kind, lock, state, operation, recipient=None, after_success=None):
     except Exception as exc:
         # External command stderr and dump contents are never included in these exceptions.
         detail = str(exc) if isinstance(exc, (RuntimeError, capture.CaptureError, offsite.OffsiteError)) else type(exc).__name__
-        event = {'event': f'{kind}_failed', 'at': utcnow(), 'error': detail,
+        retry = isinstance(exc, LockContention)
+        event = {'event': f'{kind}_failed', 'retryable_lock_contention': retry, 'at': utcnow(), 'error': detail,
                  'duration_seconds': round(time.monotonic() - started, 3)}
         try:
             event['notification_sent'] = notify(recipient if recipient is not None
@@ -110,7 +124,14 @@ def run_job(kind, lock, state, operation, recipient=None, after_success=None):
         except (OSError, RuntimeError) as state_exc:
             event['state_error'] = type(state_exc).__name__
         print(json.dumps(event, sort_keys=True), file=sys.stderr)
-        return 1
+        return 75 if retry else 1
+
+
+def configured_bytes(key, default):
+    value = int(os.environ.get(key, default))
+    if value < 0:
+        raise ValueError('capacity thresholds must be nonnegative')
+    return value
 
 
 def main():
@@ -122,14 +143,16 @@ def main():
     p.add_argument('--recipient', default=os.environ.get('DATA_BACKUP_EMAIL', ''))
     args = p.parse_args()
     def execute():
-        stage = capture.capture(args.staging_root, 80 * 1024**3)
+        reserve = configured_bytes('DATA_BACKUP_LOCAL_RESERVE_BYTES', 80 * 1024**3)
+        private_directory(args.scratch)
+        stage = capture.capture(args.staging_root, reserve)
         atomic_json(args.state_dir / 'last-local-success.json', {'at': utcnow(), 'local_stage': str(stage)})
         result = offsite.archive(stage, args.scratch, offsite.REPOSITORY,
                                  offsite.REPOSITORY_ID, offsite.production_env())
         inventory = json.loads((stage / 'inventory.json').read_text())
         result.update(
             database_count=sum(db['allow_connections'] for value in inventory.values() for db in value['databases']),
-            local_stage=str(stage))
+            local_stage=str(stage), staging_free_bytes=shutil.disk_usage(args.staging_root).free)
         receipts = args.state_dir / 'verified-archives'
         private_directory(receipts)
         atomic_json(receipts / (result['archive'] + '.json'), result)

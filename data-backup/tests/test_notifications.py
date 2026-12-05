@@ -21,3 +21,18 @@ class NotificationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TransportIntegrationTests(unittest.TestCase):
+    def test_synthetic_executable_receives_message(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            transport = root / 'sendmail'
+            transport.write_text('#!/bin/sh\ncat > "$DATA_TEST_LETTER"\n')
+            transport.chmod(0o700)
+            with mock.patch.dict(os.environ, {'DATA_BACKUP_SENDMAIL': str(transport),
+                                             'DATA_TEST_LETTER': str(root / 'letter')}):
+                self.assertTrue(backup.notify('owner@example.test', 'fixture only'))
+            self.assertIn('fixture only', (root / 'letter').read_text())

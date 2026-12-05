@@ -260,6 +260,7 @@ def main():
     parser.add_argument('--state-dir', required=True, type=Path)
     args = parser.parse_args()
     def execute():
+        backup.private_directory(args.scratch)
         state = json.loads((args.state_dir / 'last-success.json').read_text())
         return recover(state, args.scratch, offsite.REPOSITORY, offsite.REPOSITORY_ID, offsite.production_env())
     return backup.run_job('restore', args.lock_file, args.state_dir, execute)

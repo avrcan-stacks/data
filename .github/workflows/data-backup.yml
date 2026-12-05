@@ -17,8 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Borg
-        run: sudo apt-get update && sudo apt-get install -y borgbackup
+        run: sudo apt-get update && sudo apt-get install -y borgbackup shellcheck
       - name: Compile Python sources
         run: python3 -m compileall -q data-backup
       - name: Run synthetic tests
         run: python3 -m unittest discover -s data-backup/tests -v
+      - name: Validate fixture shell runner
+        run: shellcheck data-backup/tests/systemd-ci.sh
+      - name: Validate systemd static configuration and disposable runtime
+        run: bash data-backup/tests/systemd-ci.sh

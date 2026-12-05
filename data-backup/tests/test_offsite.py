@@ -39,3 +39,14 @@ class OffsiteTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RemoteCapacityTests(unittest.TestCase):
+    def test_capacity_parser_fails_closed(self):
+        with mock.patch.object(offsite.subprocess, 'run') as command:
+            command.return_value.returncode = 0
+            command.return_value.stdout = b'Filesystem 1M-blocks Used Avail Capacity Mounted on\nfixture 100 1 99 1% /home\n'
+            self.assertEqual(offsite.remote_space(), 99 * 1024**2)
+            command.return_value.stdout = b'bad output\n'
+            with self.assertRaises(offsite.OffsiteError):
+                offsite.remote_space()
