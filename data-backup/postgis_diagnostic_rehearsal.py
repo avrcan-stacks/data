@@ -115,7 +115,7 @@ def version_paths(query):
         available = [release for release in row['available'] if safe_version(release)]
         result[name] = {'default': safe_version(row['default']), 'installed': safe_version(row['installed']),
                         'available': available, 'can_install_3_4_3': OLD_VERSION in available,
-                        'upgrade_path': path if path and all(safe_version(v) for v in path.split('--')) else
+                        'upgrade_path': path if path and all(safe_version(v) or v == 'ANY' for v in path.split('--')) else
                         'available' if path else 'absent'}
     return result
 

@@ -60,6 +60,16 @@ class RestoreDiagnosticTests(unittest.TestCase):
         self.assertEqual({'phase': 'post-data/acl', 'classification': 'undefined_function',
                           'object': '_st_concavehull(geometry)'}, actual)
 
+    def test_first_error_after_many_verbose_entries_is_retained(self):
+        actual = self.summarize(
+            'pg_restore: processing data for a private table\n' * 700
+            + 'pg_restore: executing ACL "public.FUNCTION _st_concavehull(geom public.geometry)"\n'
+            'pg_restore: error: could not execute query: ERROR:  '
+            'function public._st_concavehull(public.geometry) does not exist\n'
+        )
+        self.assertEqual({'phase': 'post-data/acl', 'classification': 'undefined_function',
+                          'object': '_st_concavehull(geometry)'}, actual)
+
     def test_nonallowlisted_context_never_echoes_sql_identifiers_or_values(self):
         actual = self.summarize(
             'WARNING: collation version mismatch\n'

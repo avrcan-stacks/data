@@ -114,9 +114,9 @@ def stderr_summary(stream):
     detail = {'phase': 'pg_restore', 'classification': 'unclassified_pg_restore_exit'}
     descriptor = ''
     stream.seek(0)
-    for _ in range(512):
+    for _ in range(16_384):
         raw = stream.readline(8193)
-        if not raw or len(raw) > 8192:
+        if not raw or len(raw) > 8192 or stream.tell() > 2 * 1024**2:
             break
         line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
         toc = TOC.fullmatch(line)
