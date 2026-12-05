@@ -39,6 +39,12 @@ class RecoveryError(RuntimeError):
     pass
 
 
+class RestoreError(RecoveryError):
+    def __init__(self, returncode, dump):
+        self.returncode = returncode
+        super().__init__(f'pg_restore failed (exit {returncode}, dump {dump.name})')
+
+
 def docker(*args, stdin=None, storage=None, reserve=0):
     command = ['docker', *args]
     if storage is None:
@@ -129,15 +135,15 @@ class Cluster:
         if checks.strip() != b't':
             raise RecoveryError('scheduler isolation settings differ')
 
-    def restore(self, dump):
+    def restore(self, dump, *, stderr=subprocess.DEVNULL):
         with dump.open('rb') as stream:
             outcome = capacity.run(
                 ['docker', 'exec', '-i', self.name, 'pg_restore', '-w', '--exit-on-error',
                  '--create', '--clean', '--if-exists', '-U', self.bootstrap, '-d', self.maintenance],
                 [self.storage], reserve=self.reserve, stdin=stream,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdout=subprocess.DEVNULL, stderr=stderr)
         if outcome.returncode:
-            raise RecoveryError(f'pg_restore failed (exit {outcome.returncode}, dump {dump.name})')
+            raise RestoreError(outcome.returncode, dump)
 
 
 @contextmanager
@@ -316,7 +322,7 @@ def compare_database_evidence(target, instance, major, db, actual, label, on_mis
         raise
 
 
-def restore_cluster(path, metadata, major, image, storage, reserve, *, on_mismatch=None):
+def database_inventory(metadata):
     databases = [d for d in metadata['databases'] if d['allow_connections']]
     names = {d['name'] for d in databases}
     if len(names) != len(databases) or names != metadata['database_metadata'].keys():
@@ -325,35 +331,51 @@ def restore_cluster(path, metadata, major, image, storage, reserve, *, on_mismat
         raise RecoveryError('unsupported non-connectable database inventory')
     if {d['file'] for d in databases} != {f'db-{i:04d}.dump' for i in range(len(databases))}:
         raise RecoveryError('invalid dump inventory')
+    return databases
+
+
+def scheduler_settings(databases):
     cron_names = {d['name'] for d in databases if any(e['name']=='pg_cron' for e in d['extensions'])}
     extensions = {e['name'] for d in databases for e in d['extensions']}
     preload = [e for e in ('pg_cron','vchord') if e in extensions]
+    return cron_names, preload
+
+
+def prepare_target(target, path, metadata, major, cron_db, preload):
+    bootstrap = target.bootstrap
+    maintenance = 'verify_' + uuid.uuid4().hex
+    target.start(cron_db or maintenance, preload)
+    target.execute('createdb', '-w', '-U', target.bootstrap, maintenance)
+    target.maintenance = maintenance
+    version = int(json.loads(target.query(maintenance, "SELECT current_setting('server_version_num')::int")))
+    if version // 10000 != major or metadata['server_version_num'] // 10000 != major:
+        raise RecoveryError('PostgreSQL major version differs from configuration')
+    roles_sql = (path / 'roles.sql').read_bytes()
+    declaration = f'\nCREATE ROLE {identifier(bootstrap)};\n'.encode()
+    if roles_sql.count(declaration) != 1:
+        raise RecoveryError('missing or ambiguous bootstrap role declaration')
+    target.load(roles_sql.replace(declaration, b'\n', 1))
+    expected_roles = evidence.sorted_roles(metadata['roles'])
+    roles = json.loads(target.query(maintenance, evidence.ROLES))
+    compare(expected_roles, evidence.sorted_roles(roles), 'roles and memberships', instance=path.name, category='roles')
+    space_sql, mapping = tablespace_sql((path / 'tablespaces.sql').read_text(), metadata['tablespace_metadata'])
+    for location in mapping.values():
+        target.execute('mkdir', '-m', '700', location)
+    target.load(space_sql.encode())
+    spaces = {name: {**info, 'path': mapping[name]} for name, info in metadata['tablespace_metadata'].items()}
+    compare(spaces, json.loads(target.query(maintenance, evidence.TABLESPACES)), 'tablespaces', instance=path.name, category='tablespaces')
+    target.query(maintenance, 'ALTER DATABASE template1 IS_TEMPLATE false')
+    return version
+
+
+def restore_cluster(path, metadata, major, image, storage, reserve, *, on_mismatch=None):
+    databases = database_inventory(metadata)
+    cron_names, preload = scheduler_settings(databases)
     bootstrap = metadata['roles']['bootstrap']
     capacity.require(reserve, (storage, restore_estimate(metadata)))
     with isolated(image, bootstrap, storage, reserve) as target:
-        maintenance = 'verify_' + uuid.uuid4().hex
-        cron_db = next(iter(sorted(cron_names)), maintenance)
-        target.start(cron_db, preload)
-        target.execute('createdb', '-w', '-U', target.bootstrap, maintenance)
-        target.maintenance = maintenance
-        version = int(json.loads(target.query(maintenance, "SELECT current_setting('server_version_num')::int")))
-        if version // 10000 != major or metadata['server_version_num'] // 10000 != major:
-            raise RecoveryError('PostgreSQL major version differs from configuration')
-        roles_sql = (path / 'roles.sql').read_bytes()
-        declaration = f'\nCREATE ROLE {identifier(bootstrap)};\n'.encode()
-        if roles_sql.count(declaration) != 1:
-            raise RecoveryError('missing or ambiguous bootstrap role declaration')
-        target.load(roles_sql.replace(declaration, b'\n', 1))
-        expected_roles = evidence.sorted_roles(metadata['roles'])
-        roles = json.loads(target.query(maintenance, evidence.ROLES))
-        compare(expected_roles, evidence.sorted_roles(roles), 'roles and memberships', instance=path.name, category='roles')
-        space_sql, mapping = tablespace_sql((path / 'tablespaces.sql').read_text(), metadata['tablespace_metadata'])
-        for location in mapping.values():
-            target.execute('mkdir', '-m', '700', location)
-        target.load(space_sql.encode())
-        spaces = {name: {**info, 'path': mapping[name]} for name, info in metadata['tablespace_metadata'].items()}
-        compare(spaces, json.loads(target.query(maintenance, evidence.TABLESPACES)), 'tablespaces', instance=path.name, category='tablespaces')
-        target.query(maintenance, 'ALTER DATABASE template1 IS_TEMPLATE false')
+        cron_db = next(iter(sorted(cron_names)), None)
+        prepare_target(target, path, metadata, major, cron_db, preload)
         for db in databases:
             if db['name'] in cron_names and db['name'] != cron_db:
                 target.execute('pg_ctl', '-D', '/tmp/recovery-pgdata', '-w', 'stop', '-m', 'fast')
