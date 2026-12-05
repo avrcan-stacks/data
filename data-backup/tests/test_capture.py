@@ -1,18 +1,28 @@
-import importlib.util
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-spec = importlib.util.spec_from_file_location('capture', Path(__file__).resolve().parents[1] / 'capture.py')
-capture = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(capture)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import capture
+import evidence
+
+
+@contextmanager
+def snapshot(container, database):
+    yield 'mock-snapshot', lambda statement: discovery(container, database, statement)
 
 
 def discovery(container, database, query):
     if query == capture.EXTENSIONS:
         return [{'name': 'plpgsql', 'version': '1.0', 'schema': 'pg_catalog'}]
+    if query in (evidence.OBJECTS, evidence.SAMPLE_SQL):
+        return []
+    if query != capture.DISCOVERY:
+        return {}
     major = dict(capture.CLUSTERS)[container]
     return {'server_version_num': major * 10000, 'databases': [
         {'name': 'template0', 'allow_connections': False, 'is_template': True, 'size': 1},
@@ -40,6 +50,9 @@ class CaptureTests(unittest.TestCase):
         self.root = Path(self.tmp.name) / 'staging'
         self.sql = mock.patch.object(capture, 'sql', side_effect=discovery)
         self.exec = mock.patch.object(capture, 'docker', side_effect=docker)
+        patch = mock.patch.object(capture, 'snapshot', snapshot)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.sql.start()
         self.exec.start()
         self.addCleanup(self.sql.stop)

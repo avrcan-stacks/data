@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Experimental backup orchestration; do not activate until release gates pass."""
+"""Run daily logical capture and offsite verification."""
 import argparse
 import datetime as dt
 import fcntl
@@ -9,6 +9,9 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import tempfile
+from contextlib import contextmanager
+import stat
 import capture
 import offsite
 
@@ -24,12 +27,80 @@ def notify(recipient, detail):
         raise RuntimeError(f'notification failed (exit {result.returncode})')
     return True
 
+def private_directory(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = path.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+        raise RuntimeError('state or scratch directory must be private and owner controlled')
+
+
+@contextmanager
+def shared_lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o022:
+            raise RuntimeError('unsafe shared lock file')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError('another backup operation holds the lock') from exc
+        yield
+
+
 def atomic_json(path, data):
-    temp = path.with_name(path.name + '.tmp')
-    if temp.exists():
-        raise RuntimeError('status temporary file already exists')
-    capture.write_json(temp, data)
-    os.replace(temp, path)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            json.dump(data, handle, sort_keys=True)
+            handle.write('\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temp, path)
+            descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def run_job(kind, lock, state, operation, recipient=None):
+    os.umask(0o077)
+    started = time.monotonic()
+    prefix = 'last-' if kind == 'backup' else f'last-{kind}-'
+    try:
+        private_directory(state)
+        with shared_lock(lock):
+            result = operation()
+            result.update(at=utcnow(), duration_seconds=round(time.monotonic() - started, 3))
+            result.setdefault('event', f'{kind}_verified')
+            atomic_json(state / (prefix + 'success.json'), result)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except Exception as exc:
+        # External command stderr and dump contents are never included in these exceptions.
+        detail = str(exc) if isinstance(exc, (RuntimeError, capture.CaptureError, offsite.OffsiteError)) else type(exc).__name__
+        event = {'event': f'{kind}_failed', 'at': utcnow(), 'error': detail,
+                 'duration_seconds': round(time.monotonic() - started, 3)}
+        try:
+            event['notification_sent'] = notify(recipient if recipient is not None
+                                                else os.environ.get('DATA_BACKUP_EMAIL', ''), detail)
+        except (OSError, ValueError, RuntimeError) as notify_exc:
+            event.update(notification_sent=False, notification_error=type(notify_exc).__name__)
+        try:
+            private_directory(state)
+            atomic_json(state / (prefix + 'failure.json'), event)
+        except (OSError, RuntimeError) as state_exc:
+            event['state_error'] = type(state_exc).__name__
+        print(json.dumps(event, sort_keys=True), file=sys.stderr)
+        return 1
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)

@@ -1,5 +1,4 @@
 import datetime
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import capture
 import offsite
-from test_capture import discovery, docker
+from test_capture import discovery, docker, snapshot
 
 class OffsiteTests(unittest.TestCase):
     def test_real_borg_synthetic_create_readback_and_wrong_id(self):
@@ -23,7 +22,7 @@ class OffsiteTests(unittest.TestCase):
             repo = str(root / 'repository')
             subprocess.run(['borg', 'init', '--encryption=none', repo], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             info = json.loads(subprocess.run(['borg', 'info', '--json', repo], env=env, check=True, stdout=subprocess.PIPE).stdout)
-            with mock.patch.object(capture, 'sql', side_effect=discovery), mock.patch.object(capture, 'docker', side_effect=docker):
+            with mock.patch.object(capture, 'sql', side_effect=discovery), mock.patch.object(capture, 'docker', side_effect=docker), mock.patch.object(capture, 'snapshot', snapshot):
                 stage = capture.capture(root / 'stage', 0)
             with self.assertRaises(offsite.OffsiteError):
                 offsite.archive(stage, root, repo, 'incorrect', env)

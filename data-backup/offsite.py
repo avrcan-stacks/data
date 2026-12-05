@@ -31,6 +31,21 @@ def repository_id(repo, env):
     except (ValueError, KeyError) as exc:
         raise OffsiteError('invalid Borg repository information') from exc
 
+def archive_info(target, env):
+    try:
+        return json.loads(borg(['info', '--json', target], env))['archives'][0]
+    except (ValueError, KeyError, IndexError) as exc:
+        raise OffsiteError('invalid archive information') from exc
+
+
+def production_env():
+    env = {key: value for key, value in os.environ.items() if not key.startswith('BORG_')}
+    env['BORG_PASSCOMMAND'] = 'cat /root/.config/borg-postgres/passphrase'
+    env['BORG_RSH'] = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes'
+    env['TZ'] = 'UTC'
+    return env
+
+
 def archive(stage, scratch, repository, expected_id, env, now=None):
     if stage.is_symlink():
         raise OffsiteError('stage must not be a symlink')
@@ -58,13 +73,11 @@ def archive(stage, scratch, repository, expected_id, env, now=None):
         for marker in ('SHA256SUMS.json', 'CAPTURE_COMPLETE'):
             if (stage / marker).read_bytes() != (restored / marker).read_bytes():
                 raise OffsiteError('readback metadata differs from source')
-    try:
-        info = json.loads(borg(['info', '--json', target], env))
-        size = info['archives'][0]['stats']['original_size']
-    except (ValueError, KeyError, IndexError) as exc:
-        raise OffsiteError('invalid archive statistics') from exc
+    info = archive_info(target, env)
     return {'event': 'offsite_readback_verified', 'archive': name, 'repository_id': expected_id,
-            'uncompressed_archive_bytes': size}
+            'archive_id': info['id'], 'manifest_sha256': capture.sha256(stage / 'SHA256SUMS.json'),
+            'uncompressed_archive_bytes': info['stats']['original_size']}
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -73,11 +86,7 @@ def main():
     p.add_argument('--lock-file', type=Path, required=True)
     args = p.parse_args()
     os.umask(0o077)
-    env = dict(os.environ)
-    # Fixed production settings; tests call archive() using synthetic local repositories.
-    env.pop('BORG_PASSPHRASE', None)
-    env['BORG_PASSCOMMAND'] = 'cat /root/.config/borg-postgres/passphrase'
-    env['BORG_RSH'] = 'ssh -o BatchMode=yes'
+    env = production_env()
     try:
         with args.lock_file.open('a') as lock:
             try:

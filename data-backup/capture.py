@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Capture local logical dumps. This component does not create offsite backups."""
 import argparse
+from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import hashlib
@@ -8,9 +9,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import re
+import select
 import subprocess
 import sys
 import tempfile
+from urllib.parse import quote
+import evidence
 
 CLUSTERS = (("postgres", 19), ("postgis", 16), ("immich-db", 18))
 DISCOVERY = """SELECT json_build_object(
@@ -35,12 +40,50 @@ def docker(container, script, *args, stdout=subprocess.PIPE, stdin=None):
         raise CaptureError(f"{container}: command failed (exit {result.returncode})")
     return result.stdout
 
+def database_arg(name):
+    return 'postgresql:///' + quote(name, safe='')
+
+
 def sql(container, database, query):
-    output = docker(container, 'exec psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" -c "$2"', database, query)
+    output = docker(container, 'exec psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1" -c "$2"', database_arg(database), query)
     try:
         return json.loads(output)
     except (ValueError, TypeError) as exc:
         raise CaptureError(f"{container}: invalid discovery output") from exc
+
+@contextmanager
+def snapshot(container, database):
+    """Keep the exporting read-only transaction open until the dump finishes."""
+    connection = database_arg(database)
+    command = ['docker', 'exec', '-i', container, 'sh', '-c',
+               'exec psql -X -qAt -w -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1"',
+               'backup', connection]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            process.stdin.write(b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSELECT pg_export_snapshot();\n")
+            process.stdin.flush()
+            if not select.select([process.stdout], [], [], 30)[0]:
+                raise CaptureError('snapshot export timed out')
+            token = process.stdout.readline().decode('ascii').strip()
+            if not re.fullmatch(r'[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+', token):
+                raise CaptureError('snapshot export failed')
+
+            def query(statement):
+                prefix = ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; "
+                          f"SET TRANSACTION SNAPSHOT '{token}'; SET LOCAL statement_timeout='5min'; "
+                          "SET LOCAL timezone='UTC'; SET LOCAL datestyle='ISO, YMD'; "
+                          "SET LOCAL search_path=pg_catalog; ")
+                return sql(container, database, prefix + statement)
+            yield token, query
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
 
 def sha256(path):
     digest = hashlib.sha256()
@@ -58,8 +101,8 @@ def write_json(path, value):
 
 def manifest(stage):
     entries = list(stage.rglob('*'))
-    if any(p.is_symlink() for p in entries):
-        raise CaptureError('symlink in capture')
+    if any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in entries):
+        raise CaptureError('unsafe filesystem entry in capture')
     files = sorted(p for p in entries if p.is_file() and p.relative_to(stage).as_posix() not in ('SHA256SUMS.json', 'CAPTURE_COMPLETE', 'OFFSITE_COMPLETE'))
     if not files:
         raise CaptureError('empty capture')
@@ -76,7 +119,7 @@ def verify(stage):
 def capture(root, reserve_bytes):
     os.umask(0o077)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if root.is_symlink() or root.stat().st_mode & 0o077:
+    if root.is_symlink() or root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077:
         raise CaptureError('staging root must be private and not a symlink')
     stage = Path(tempfile.mkdtemp(prefix='capture-', dir=root))
     try:
@@ -115,14 +158,24 @@ def capture(root, reserve_bytes):
                 docker(container, 'exec pg_dumpall -U "$POSTGRES_USER" --globals-only', stdout=f)
             if (cluster / 'globals.sql').stat().st_size == 0:
                 raise CaptureError(f'{container}: empty globals')
+            with (cluster / 'roles.sql').open('xb') as f:
+                docker(container, 'exec pg_dumpall -w -U "$POSTGRES_USER" --roles-only --quote-all-identifiers', stdout=f)
+            with (cluster / 'tablespaces.sql').open('xb') as f:
+                docker(container, 'exec pg_dumpall -w -U "$POSTGRES_USER" --tablespaces-only', stdout=f)
+            for key, statement in (('roles', evidence.ROLES), ('database_metadata', evidence.DATABASES),
+                                   ('tablespace_metadata', evidence.TABLESPACES)):
+                inventory[container][key] = sql(container, 'postgres', statement)
             dbs = [x for x in inventory[container]['databases'] if x['allow_connections']]
             for index, db in enumerate(dbs):
                 name = db['name']
                 db['file'] = f'db-{index:04d}.dump'
-                db['extensions'] = sql(container, name, EXTENSIONS)
                 path = cluster / db['file']
-                with path.open('xb') as f:
-                    docker(container, 'exec pg_dump -U "$POSTGRES_USER" -Fc -d "$1"', name, stdout=f)
+                with snapshot(container, name) as (token, query):
+                    db['extensions'] = query(EXTENSIONS)
+                    db['evidence'] = evidence.database(query, db['extensions'])
+                    with path.open('xb') as f:
+                        docker(container, 'exec pg_dump -U "$POSTGRES_USER" -w -Fc --create --snapshot="$2" --lock-wait-timeout=30s -d "$1"',
+                               database_arg(name), token, stdout=f)
                 if path.stat().st_size == 0:
                     raise CaptureError(f'{container}: empty dump')
                 with path.open('rb') as f:
@@ -133,7 +186,11 @@ def capture(root, reserve_bytes):
             if before_names != after_names:
                 raise CaptureError(f'{container}: database inventory changed during capture')
         write_json(stage / 'inventory.json', inventory)
-        write_json(stage / 'SHA256SUMS.json', manifest(stage))
+        checksums = manifest(stage)
+        for filename in checksums:
+            with (stage / filename).open('rb') as file:
+                os.fsync(file.fileno())
+        write_json(stage / 'SHA256SUMS.json', checksums)
         verify(stage)
         # This marker certifies capture only, not Borg upload or recovery.
         write_json(stage / '.capture-complete.tmp', {'at': dt.datetime.now(dt.timezone.utc).isoformat()})
