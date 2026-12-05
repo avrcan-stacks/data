@@ -7,7 +7,7 @@ These procedures are for separately authorized release and incident operations. 
 1. Review the approved implementation revision and image IDs. Install Python 3.10+, Docker, Borg client 1.2.0 for the existing Storage Box, and a configured sendmail-compatible executable. Keep the existing SSH alias, pinned host key and root-only `/root/.config/borg-postgres/passphrase` source. The expected repository is `ssh://storagebox/./backups/postgres/repository`, ID `0d89819fb0aa07c6adc1583c0f0696955391535a536b6645141b9bc10ce1b86b`, repokey BLAKE2b. Confirm the ID and encryption mode during the separately authorized first backup. Never initialize a replacement repository at that URL.
 2. Stage the reviewed code in the service path `/opt/stacks/data/data-backup`. Record previous unit and configuration versions. Create private root-owned directories `/var/lib/data-backup`, `/opt/stacks/data/backups/data-daily`, and `/opt/stacks/data/backups/data-backup-scratch` with `install -d -m 0700`. Leave historical directories untouched. The lock is `/run/lock/data-backup.lock`. Use the same inode and path for every operation and never remove the file while an operation might hold it.
 3. Install a root-owned 0600 `/etc/data-backup.env` using the example. Set an explicitly approved email recipient and an absolute sendmail-compatible transport path. Test submission and confirm delivery with the recipient out of band. Keep both retention options disabled for initial acceptance. Set local and remote warning and reserve thresholds in bytes. The default free-space reserve is 80 GiB on each target filesystem, plus a 1 GiB reaction margin. The backup estimates twice the discovered source sizes for logical output and budgets staging and readback together on shared filesystems. It checks the reserve before and during writers and checks the actual stage size before readback. The Storage Box preflight budgets the entire stage plus 20 GiB by default using `df -m`. The capacity probe uses the documented Storage Box SSH command. [Hetzner capacity documentation](https://docs.hetzner.com/storage/storage-box/available-disk-space/)
-4. The verifier uses the revision's exact local image IDs. To update the approved images, point `DATA_BACKUP_RECOVERY_IMAGES` to a root-owned JSON file with exactly the keys `postgres`, `postgis`, and `immich-db`, each mapped to an immutable local `sha256:` image ID. Check PostgreSQL major, source extension versions and collations before accepting replacements. The verifier has no network and never pulls images. The verifier budgets the archive extraction plus the largest cluster's estimated restore space on the scratch filesystem. Each database cluster uses a fresh empty scratch directory bound only to its own disposable container. The estimate includes twice the discovered cluster size plus 1 GiB for working space. Reserve violations stop the writer and trigger cleanup of the disposable extraction and recovery target. No previous successful backup is removed to free space.
+4. The verifier uses the revision's exact local image IDs. To update the approved images, point `DATA_BACKUP_RECOVERY_IMAGES` to a root-owned JSON file with exactly the keys `postgres`, `postgis`, and `immich-db`, each mapped to an immutable local `sha256:` image ID. Check PostgreSQL major, source extension versions and collations before accepting replacements. Use a Linux Docker Engine with support for `bind-recursive=disabled`. The verifier has no network and never pulls images. It budgets archive extraction plus the largest cluster's estimated restore space on the scratch filesystem. The estimate includes twice the discovered cluster size plus 1 GiB for working space. Each cluster gets fresh scratch beneath the private verifier-owned parent. On teardown Docker removes the writer by ID. Then a short-lived network-disabled container running as the same PostgreSQL user removes the contents of that exact bind. The host only removes the empty directory. A reserve violation stops the writer and triggers the same teardown. Cleanup failures report the container ID and the path of any surviving scratch directory. A hard kill or host loss can leave disposable resources for separately authorized inspection. [Docker bind mount options](https://docs.docker.com/engine/storage/bind-mounts/#recursive-mounts)
 5. After separate authorization to install units, copy the versioned services and timers to `/etc/systemd/system`, run `systemd-analyze verify /etc/systemd/system/data-backup*.{service,timer}`, and run `systemctl daemon-reload`. Keep timers disabled during first acceptance. After authorization for a live first backup, start `data-backup.service` once. Inspect `journalctl -u data-backup.service`, the local success timestamp, and `last-success.json`. Check database count, explicit exclusions, archive ID and size, execution time, and the archived manifest fingerprint. After the separately authorized isolated production restore, start `data-backup-restore.service` once and review the recovery result for the same archive ID. Resolve any error. Historical strict restore exceptions for `farma_db` and `mozzart_db` require specific investigation if reproduced. Do not waive strict errors to mark acceptance successful.
 6. Only after explicit production activation approval, enable and start `data-backup.timer`, `data-backup-integrity.timer`, `data-backup-restore.timer`, and `data-backup-monitor.timer`. Check `systemctl list-timers 'data-backup*'` and verify the configured schedules and alert destination.
 
@@ -30,22 +30,76 @@ After separate production-pruning approval, use the same command with `--apply` 
 
 Obtain incident authorization and preserve the affected source, credentials and historical backups. Use a disposable recovery host with sufficient independent storage. Recover the reviewed repository ID, SSH host fingerprint, independent Borg key export and passphrase from their designated custodians. Verify both custody paths from a separate endpoint, including retrieval and an approved decryption check. Keep recovery key and passphrase separately in owner-approved custody. Do not print the files, include hashes from role dumps in incident logs, or store secrets in Git. Resolve or formally accept potential previous passphrase exposure. Rotation is a separate task.
 
-Prefer an archive identified by the newest verified receipt with both archive and manifest IDs. For an older point, independently reconcile its name and ID with archived receipts and the incident recovery requirements. With read access authorized, run the following from the recovery host. Set `ARCHIVE` from the reviewed receipt, `REPO` to the approved URL and `STAGING` to an empty private extraction directory. Set `REPO_ID` and `ARCHIVE_ID` to the independently verified IDs and `RESERVE_BYTES` to the recovery host reserve. Paths and credentials on this host may differ from production.
+### Borg client and compatibility
+
+Use the **Borg 1.2.0** CLI and the Borg 1.2.0 Python module from the same package for recovery of the approved Storage Box repository. It uses Borg 1.x `repokey-blake2` encryption and requires the repository key and its passphrase. The guarded worker checks repository encryption and identity within the extraction lock.
+
+| Client package | Verified disposable `repokey-blake2` operations | Approved Storage Box recovery |
+| --- | --- | --- |
+| Ubuntu 22.04 `borgbackup=1.2.0-1ubuntu1.22.04.1` | Locked create and extract with the version and encryption gate enabled, archive replacement rejection, historical protection and scoped retention | Supported client. Storage Box access and custodial recovery require separately authorized verification. |
+| Ubuntu 24.04 `borgbackup=1.2.8-1` | Locked create and extract, archive replacement rejection, historical protection and scoped retention using a disposable repository | The guarded Storage Box path rejects this client version. |
+
+Each integration run creates its own repository. Borg 2 and other client versions are outside the verified matrix.
+
+Provision a fresh Ubuntu 22.04 LTS recovery host or VM with official signed Ubuntu repositories and `jammy-updates` Universe enabled. Install the tested package and verify both entry points. If that package is unavailable, obtain it and its dependencies through an approved mirror of the signed Ubuntu archive, or use a previously verified recovery host image. Stop if APT authentication fails or either version check fails. [Ubuntu Jammy package](https://packages.ubuntu.com/jammy-updates/borgbackup) · [Ubuntu Noble package](https://packages.ubuntu.com/noble/borgbackup)
 
 ```bash
-umask 077
-export BORG_RSH='ssh -o BatchMode=yes -o StrictHostKeyChecking=yes'
-export BORG_PASSCOMMAND='cat /secure/private/approved-passphrase-file'
-borg info --json "$REPO"
-borg info --json "$REPO::$ARCHIVE"
-(cd "$STAGING" && python3 /path/to/data-backup/borg_bound.py extract "$REPO::$ARCHIVE" \
-  "$REPO_ID" --archive-id "$ARCHIVE_ID" --encryption repokey-blake2 --reserve "$RESERVE_BYTES")
-PYTHONPATH=/path/to/data-backup python3 -c \
-  'import capture,sys; from pathlib import Path; capture.verify(Path(sys.argv[1]))' "$STAGING"
-sha256sum "$STAGING/SHA256SUMS.json"
+set -euo pipefail
+sudo apt-get update -o APT::Update::Error-Mode=any
+apt-cache policy borgbackup
+sudo apt-get install --no-install-recommends borgbackup=1.2.0-1ubuntu1.22.04.1
+test "$(/usr/bin/borg --version)" = 'borg 1.2.0'
+test "$(/usr/bin/python3 -c 'import borg; print(borg.__version__)')" = '1.2.0'
 ```
 
-Compare repository and archive IDs, then compare the manifest's SHA-256 against the independently stored receipt. Review `inventory.json` for cluster versions, database ownership, recorded exclusions, roles and membership, tablespaces, and extensions. An archive listing and a valid checksum establish bytes and identity. Successful recovery also requires database restoration and the comparisons below.
+### Preflight and locked extraction
+
+Use the newest verified receipt suitable for the incident. Independently reconcile the archive name, archive ID and manifest hash against a retained receipt. Confirm the repository URL and pinned SSH host key through the recovery custodian. Check that the selected backup includes the required PostgreSQL major versions, extensions and tablespace inventory. Provide private scratch on a filesystem with room for the archive's uncompressed size, the largest restored-cluster estimate and the configured reserve. Confirm the approved, locally available recovery image IDs if restoring databases on this host. The extraction preflight checks the reserve against the archive size under the lock.
+
+With read access authorized, set `CODE`, `SCRATCH`, `REPO`, `REPO_ID`, `ARCHIVE`, `ARCHIVE_ID`, `MANIFEST_SHA256` and `RESERVE_BYTES` from the reviewed code, host plan and verified receipt. Use absolute paths for `CODE` and `SCRATCH`. Replace the passphrase file path with the private file issued by the custodian. Use a dedicated recovery account with a provisioned SSH alias and pinned `known_hosts` entry. If Borg reports an identity or location warning, stop and have the custodian reconcile the discrepancy.
+
+```bash
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+for setting in "${!BORG_@}"; do unset "$setting"; done
+export BORG_RSH='ssh -o BatchMode=yes -o StrictHostKeyChecking=yes'
+export BORG_PASSCOMMAND='cat /secure/private/approved-passphrase-file'
+test "$(borg --version)" = 'borg 1.2.0'
+test "$(python3 -c 'import borg; print(borg.__version__)')" = '1.2.0'
+PYTHONPATH="$CODE" python3 - "$SCRATCH" "$REPO" "$REPO_ID" "$ARCHIVE" "$ARCHIVE_ID" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+import backup
+import offsite
+
+scratch, repo, repo_id, archive, archive_id = sys.argv[1:]
+backup.private_directory(Path(scratch))
+if repo != offsite.REPOSITORY or repo_id != offsite.REPOSITORY_ID:
+    sys.exit('unexpected approved repository URL or ID')
+if offsite.repository_id(repo, os.environ) != repo_id:
+    sys.exit('repository identity mismatch')
+info = json.loads(offsite.borg(['info', '--json', f'{repo}::{archive}'], os.environ))
+if len(info['archives']) != 1 or info['archives'][0]['id'] != archive_id:
+    sys.exit('archive identity mismatch')
+PY
+STAGING=$(mktemp -d -- "$SCRATCH/data-recovery-extract.XXXXXXXX")
+(cd "$STAGING" && python3 "$CODE/borg_bound.py" extract "$REPO::$ARCHIVE" \
+  "$REPO_ID" --archive-id "$ARCHIVE_ID" --encryption repokey-blake2 --reserve "$RESERVE_BYTES")
+test -f "$STAGING/CAPTURE_COMPLETE"
+PYTHONPATH="$CODE" python3 -c \
+  'import capture,sys; from pathlib import Path; capture.verify(Path(sys.argv[1]))' "$STAGING"
+printf '%s  %s\n' "$MANIFEST_SHA256" "$STAGING/SHA256SUMS.json" | sha256sum --check --status
+```
+
+For a complete unattended verification on a prepared recovery host, place the reviewed receipt at `$STATE/last-success.json` in a private state directory and provision the verifier's root-only passphrase source and pinned SSH configuration as described above. Run the verifier under the same lock used by other backup jobs on that host. `IMAGES` is the absolute path to the reviewed three-image mapping. The command performs extraction, remaps tablespaces and compares all restored databases.
+
+```bash
+/usr/bin/python3 "$CODE/recovery.py" --scratch "$SCRATCH" --state-dir "$STATE" \
+  --lock-file "$LOCK" --images-json "$IMAGES"
+```
 
 ## Individual database recovery
 
@@ -67,5 +121,12 @@ The monthly verifier always disposes of its target. For an incident candidate, m
 - Daily runs are scheduled at 03:00 UTC, integrity weekly on Sunday at 05:00 UTC and recovery on the first day of each month at 07:00 UTC. Persistent timers catch up one missed calendar trigger. All mutating or verification jobs share the lock. Exit 75 marks contention and permits up to four total starts in six hours with a 15-minute retry interval. Exit 1 propagates without an automatic retry. Review the holder and any missed/stale status before considering an authorized manual retry. A backup failure retains staging and never initiates retention.
 - If an authorized installation must be rolled back, disable and stop only the four DATA-BACKUP-01 timers, stop the corresponding services, verify the shared lock is unheld and inspect only verifier-owned temporary resources. Restore recorded systemd/configuration versions and run `systemctl daemon-reload`. Check the timer list and status. Retain all archives, staging, receipts, and credentials. Disable retention settings independently if only retention needs to be suspended.
 - Capture reconciles database OIDs, ownership, connection flags, roles, membership, privileges, and tablespace metadata before and after the online operation. It can detect catalog drift that persists through a reconciliation boundary. It cannot detect a change that is fully reverted between observations. Per-database snapshots are independent. If the inventory drifts, investigate the logged failure and retry in a period without concurrent DDL.
+
+### Proposed notification and retry policies
+
+Both settings default to `disabled` pending owner approval of the intervals.
+
+- `DATA_BACKUP_NOTIFICATION_DEDUPLICATION=enabled` sends the first or materially changed condition immediately. An identical condition is rate limited for 24 hours following a successful submission. The next failed run or hourly monitor check after the interval sends a reminder. A successful run clears its job's notification state. The private state directory holds mode-0600 fingerprints and timestamps per job. Transport or state failures are logged in the same event, and unsuccessful submission is eligible for another attempt on the next check. The underlying exit status and failure and staleness records continue for every run.
+- `DATA_BACKUP_INVENTORY_DRIFT_RETRY=enabled` gives an explicitly detected catalog reconciliation mismatch up to four total attempts within the daily service invocation, with a 15-minute wait between attempts. Each attempt reacquires the shared lock and writes a fresh stage. Rejected stages remain for diagnosis. Previous verified archives and receipts remain available, and failure notifications and staleness monitoring continue. Final drift failure exits 1. Contention on the initial attempt still uses the existing systemd exit-75 policy. Contention during a drift retry ends that batch with exit 1. With the default setting, detected inventory drift is logged as a distinct failure with exit 1 after the first attempt.
 - Reserve monitoring polls long writes at 100 ms intervals and includes an additional 1 GiB margin. Use dedicated storage or enforce filesystem quotas if the reserve must be guaranteed against unrelated writers. An independent process can allocate space between polls, and cancellation and kernel writeback take time. Capacity estimates do not guarantee that a restore will fit.
 - Open release risks include the single offsite repository, absent append-only protection, plaintext local staging, unresolved credential exposure and custody, no PITR, and no atomic cross-database snapshot. Local disk and backup workload share host resources. Recovery points and duration depend on successful schedules, capacity and observed restore times.

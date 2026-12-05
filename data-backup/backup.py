@@ -3,6 +3,7 @@
 import argparse
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,10 @@ import capture
 import capacity
 import offsite
 import retention
+
+NOTIFICATION_INTERVAL = 24 * 60 * 60
+INVENTORY_DRIFT_ATTEMPTS = 4
+INVENTORY_DRIFT_WAIT = 15 * 60
 
 def notify(recipient, detail):
     if not recipient:
@@ -51,14 +56,15 @@ class LockContention(RuntimeError):
 
 
 @contextmanager
-def shared_lock(path):
+def shared_lock(path, *, blocking=False):
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'r+') as lock:
         info = os.fstat(lock.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o022:
             raise RuntimeError('unsafe shared lock file')
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(lock, mode)
         except BlockingIOError as exc:
             raise LockContention('another backup operation holds the lock') from exc
         yield
@@ -86,7 +92,69 @@ def utcnow():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
-def run_job(kind, lock, state, operation, recipient=None, after_success=None):
+def notification_state(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, 'r') as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise RuntimeError('unsafe notification state')
+        record = json.load(handle)
+    if (not isinstance(record, dict) or not re.fullmatch(r'[a-f0-9]{64}', str(record.get('fingerprint')))
+            or 'sent_at' not in record or (record['sent_at'] is not None
+                                            and type(record['sent_at']) not in (int, float))):
+        raise ValueError('invalid notification state')
+    return record
+
+
+def notify_event(state, kind, event, recipient, detail, condition):
+    def deliver():
+        try:
+            event['notification_sent'] = notify(recipient, detail)
+        except (OSError, ValueError, RuntimeError) as exc:
+            event.update(notification_sent=False, notification_error=str(exc))
+
+    if not recipient or os.environ.get('DATA_BACKUP_NOTIFICATION_DEDUPLICATION') != 'enabled':
+        deliver()
+        return
+
+    path = state / f'notification-{kind}.json'
+    fingerprint = hashlib.sha256(json.dumps([recipient, condition], sort_keys=True).encode()).hexdigest()
+    try:
+        private_directory(state)
+        with shared_lock(state / f'notification-{kind}.lock', blocking=True):
+            try:
+                prior = notification_state(path)
+            except (OSError, ValueError, RuntimeError) as exc:
+                event['notification_state_error'] = str(exc)
+                prior = {}
+            sent_at = prior.get('sent_at')
+            if (prior.get('fingerprint') == fingerprint and sent_at is not None
+                    and 0 <= time.time() - sent_at < NOTIFICATION_INTERVAL):
+                event.update(notification_sent=False, notification_suppressed=True)
+                return
+            deliver()
+            atomic_json(path, {'fingerprint': fingerprint, 'sent_at': time.time() if event['notification_sent'] else None})
+    except (OSError, RuntimeError) as exc:
+        event['notification_state_error'] = str(exc)
+        if 'notification_sent' not in event:
+            deliver()
+
+
+def reset_notification(state, kind, result):
+    if os.environ.get('DATA_BACKUP_NOTIFICATION_DEDUPLICATION') == 'enabled':
+        try:
+            private_directory(state)
+            with shared_lock(state / f'notification-{kind}.lock', blocking=True):
+                (state / f'notification-{kind}.json').unlink(missing_ok=True)
+        except (OSError, RuntimeError) as exc:
+            result['notification_state_error'] = str(exc)
+
+
+def run_job(kind, lock, state, operation, recipient=None, after_success=None, *, inventory_retry=False):
     os.umask(0o077)
     started = time.monotonic()
     prefix = 'last-' if kind == 'backup' else f'last-{kind}-'
@@ -97,6 +165,7 @@ def run_job(kind, lock, state, operation, recipient=None, after_success=None):
             result.update(at=utcnow(), duration_seconds=round(time.monotonic() - started, 3))
             result.setdefault('event', f'{kind}_verified')
             atomic_json(state / (prefix + 'success.json'), result)
+            reset_notification(state, kind, result)
             if after_success is not None:
                 try:
                     result.update(after_success(result))
@@ -112,21 +181,26 @@ def run_job(kind, lock, state, operation, recipient=None, after_success=None):
     except Exception as exc:
         # External command stderr and dump contents are never included in these exceptions.
         detail = str(exc) if isinstance(exc, (RuntimeError, capture.CaptureError, offsite.OffsiteError)) else type(exc).__name__
-        retry = isinstance(exc, LockContention)
-        event = {'event': f'{kind}_failed', 'retryable_lock_contention': retry, 'at': utcnow(), 'error': detail,
+        contention = isinstance(exc, LockContention)
+        drift = kind == 'backup' and isinstance(exc, capture.InventoryDrift)
+        drift_retry = drift and inventory_retry
+        event = {'event': f'{kind}_failed', 'retryable_lock_contention': contention, 'at': utcnow(), 'error': detail,
+                 'inventory_drift': drift, 'retryable_inventory_drift': drift_retry,
                  'duration_seconds': round(time.monotonic() - started, 3)}
-        try:
-            event['notification_sent'] = notify(recipient if recipient is not None
-                                                else os.environ.get('DATA_BACKUP_EMAIL', ''), detail)
-        except (OSError, ValueError, RuntimeError) as notify_exc:
-            event.update(notification_sent=False, notification_error=type(notify_exc).__name__)
+        # A fresh staging path is evidence, not a change to the failure itself.
+        cause = exc.__cause__ if isinstance(exc, capture.CaptureError) else None
+        condition = (type(exc).__name__, str(cause) if cause is not None else detail)
+        notify_event(state, kind, event, recipient if recipient is not None
+                     else os.environ.get('DATA_BACKUP_EMAIL', ''), detail, condition)
         try:
             private_directory(state)
             atomic_json(state / (prefix + 'failure.json'), event)
         except (OSError, RuntimeError) as state_exc:
             event['state_error'] = type(state_exc).__name__
         print(json.dumps(event, sort_keys=True), file=sys.stderr)
-        return 75 if retry else 1
+        if contention:
+            return 75
+        return 76 if drift_retry else 1
 
 
 def configured_bytes(key, default):
@@ -169,7 +243,14 @@ def main():
         atomic_json(args.state_dir / 'last-local-retention-success.json', {'at': utcnow(), 'removed': len(removed)})
         return {'local_retention_removed': len(removed)}
 
-    return run_job('backup', args.lock_file, args.state_dir, execute, args.recipient, complete)
+    attempts = INVENTORY_DRIFT_ATTEMPTS if os.environ.get('DATA_BACKUP_INVENTORY_DRIFT_RETRY') == 'enabled' else 1
+    for attempt in range(1, attempts + 1):
+        status = run_job('backup', args.lock_file, args.state_dir, execute, args.recipient, complete,
+                         inventory_retry=attempt < attempts)
+        if status != 76:
+            # A contention during a drift retry must not start a fresh batch.
+            return 1 if attempt > 1 and status == 75 else status
+        time.sleep(INVENTORY_DRIFT_WAIT)
 
 
 if __name__ == '__main__':

@@ -106,9 +106,10 @@ class CaptureTests(unittest.TestCase):
                 return f'catalog signature {index}'
             return discovery(container, database, query)
         with mock.patch.object(capture, 'sql', side_effect=changed):
-            with self.assertRaisesRegex(capture.CaptureError, 'inventory changed'):
+            with self.assertRaisesRegex(capture.InventoryDrift, 'inventory changed'):
                 capture.capture(self.root, 0)
         self.assertFalse(any(self.root.rglob('CAPTURE_COMPLETE')))
+        self.assertTrue(any(self.root.rglob('*.dump')))
 
     def test_version_mismatch(self):
         with mock.patch.object(capture, 'docker', return_value=b'pg_dump 14.0'):

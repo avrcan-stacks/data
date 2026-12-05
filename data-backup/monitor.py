@@ -64,14 +64,6 @@ def assess(state, storage, warning_bytes, now=None):
         issues.append({'type': 'remote_capacity_warning', 'free_bytes_at_last_upload': remote_bytes})
     return issues
 
-def alert(recipient, result, detail):
-    try:
-        result['notification_sent'] = backup.notify(recipient, detail)
-    except (OSError, ValueError, RuntimeError) as exc:
-        result['notification_sent'] = False
-        result['notification_error'] = str(exc)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, required=True)
@@ -88,7 +80,8 @@ def main():
         issues = assess(args.state_dir, args.storage, warning)
     except (OSError, ValueError) as exc:
         result = {'event': 'monitor_failed', 'at': backup.utcnow(), 'error': str(exc)}
-        alert(args.recipient, result, str(exc))
+        backup.notify_event(args.state_dir, 'monitor', result, args.recipient, str(exc),
+                            ('monitor_failed', type(exc).__name__, str(exc)))
         try:
             backup.private_directory(args.state_dir)
             backup.atomic_json(args.state_dir / 'last-monitor-failure.json', result)
@@ -98,7 +91,11 @@ def main():
         return 1
     result = {'event': 'monitor_alert' if issues else 'monitor_ok', 'issues': issues}
     if issues:
-        alert(args.recipient, result, json.dumps(issues))
+        # Capacity values fluctuate while the same warning remains active.
+        condition = ('monitor_alert', sorted((issue['type'], issue.get('check', '')) for issue in issues))
+        backup.notify_event(args.state_dir, 'monitor', result, args.recipient, json.dumps(issues), condition)
+    else:
+        backup.reset_notification(args.state_dir, 'monitor', result)
     print(json.dumps(result, sort_keys=True))
     return 1 if issues else 0
 

@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -133,25 +135,85 @@ class Cluster:
 
 
 @contextmanager
+def defer_interrupts():
+    # Finish acquiring the container ID or cleaning up before handling a signal.
+    interrupted = False
+
+    def remember(_signal, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    handlers = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            handlers[sig] = signal.signal(sig, remember)
+        yield
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    if interrupted:
+        raise RecoveryError('recovery interrupted')
+
+
+@contextmanager
+def managed_storage(scratch):
+    backup.private_directory(scratch)
+    path = Path(tempfile.mkdtemp(prefix='data-recovery-db-', dir=scratch.resolve(strict=True)))
+    try:
+        yield path
+    finally:
+        original = sys.exc_info()[1]
+        try:
+            # Only the owning container user can remove its mode-0700 contents.
+            path.rmdir()
+        except OSError as exc:
+            detail = f'could not remove managed recovery scratch {path} (errno {exc.errno})'
+            if original is None:
+                raise RecoveryError(detail) from exc
+            print(detail, file=sys.stderr)
+
+
+def remove_container(container_id):
+    try:
+        docker('rm', '-f', '-v', container_id)
+    except RecoveryError:
+        # A stopped container can be removed normally. If it disappeared, verify
+        # its absence before allowing another process to write the same bind.
+        if docker('container', 'ls', '-aq', '--no-trunc', '--filter', f'id={container_id}').strip():
+            raise
+
+
+@contextmanager
 def isolated(image, bootstrap, storage=None, reserve=0):
     if not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
         raise RecoveryError('restore image must be an approved local image ID')
     nonce = uuid.uuid4().hex
     name = 'data-backup-recovery-' + nonce
-    # Reserve the name first and only clean up by the ID returned by docker.
-    mount = []
+    options = ['--pull=never', '--network=none', '--cap-drop=ALL',
+               '--security-opt=no-new-privileges', '--user=postgres']
     if storage is not None:
-        storage = storage.resolve(strict=True)
-        if any(c in str(storage) for c in (':', ',', '\n')):
+        backup.private_directory(storage.parent)
+        metadata = storage.lstat()
+        if (storage.resolve(strict=True) != storage or not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o700
+                or not storage.name.startswith('data-recovery-db-') or any(storage.iterdir())):
+            raise RecoveryError('invalid managed recovery scratch directory')
+        if any(c in str(storage) for c in (':', ',', '\n', '"')):
             raise RecoveryError('unsupported disposable storage path')
-        mount = ['--mount', f'type=bind,src={storage},dst=/tmp,bind-propagation=rprivate']
-    container_id = docker('create', '--pull=never', '--name', name, '--network=none',
-                          '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=postgres',
-                          '--env=PGHOST=/tmp', '--env=LC_ALL=C.UTF-8',
-                          *mount, '--entrypoint=sleep', image, 'infinity').decode().strip()
-    if not re.fullmatch(r'[a-f0-9]{64}', container_id):
-        raise RecoveryError('invalid verification container ID')
+        options += ['--group-add', str(metadata.st_gid), '--mount',
+                    f'type=bind,src={storage},dst=/tmp,bind-propagation=rprivate,bind-recursive=disabled']
+        # The private parent controls access. The sticky bind lets postgres
+        # create files through the scratch group without granting world access.
+        storage.chmod(0o1770)
+    container_id = None
+    started = False
     try:
+        with defer_interrupts():
+            ident = docker('create', '--name', name, *options, '--env=PGHOST=/tmp', '--env=LC_ALL=C.UTF-8',
+                           '--entrypoint=sleep', image, 'infinity').decode().strip()
+            if not re.fullmatch(r'[a-f0-9]{64}', ident):
+                raise RecoveryError('invalid verification container ID')
+            container_id = ident
         config = json.loads(docker('inspect', container_id))[0]
         host = config['HostConfig']
         binds = [m for m in config['Mounts'] if m['Type'] == 'bind']
@@ -163,13 +225,32 @@ def isolated(image, bootstrap, storage=None, reserve=0):
                 or host['Binds']
                 or set(config.get('NetworkSettings', {}).get('Networks', {})) - {'none'}):
             raise RecoveryError('restore environment is not isolated')
+        # A failed start may already have launched the container.
+        started = True
         docker('start', container_id)
         instance = Cluster(container_id, bootstrap, storage, reserve)
         instance.execute('initdb', '-D', '/tmp/recovery-pgdata', '-U', instance.bootstrap,
                          '--auth-local=trust', '--auth-host=reject', '--no-instructions')
         yield instance
     finally:
-        docker('rm', '-f', '-v', container_id)
+        original = sys.exc_info()[1]
+        if container_id is not None:
+            try:
+                with defer_interrupts():
+                    remove_container(container_id)
+                    if started and storage is not None:
+                        current = storage.lstat()
+                        if (current.st_dev, current.st_ino) != (metadata.st_dev, metadata.st_ino):
+                            raise RecoveryError('managed recovery scratch identity changed')
+                        # The writer is gone. Reuse its user and exact bind even
+                        # after a crash. find unlinks symlinks without following them.
+                        docker('run', '--rm', *options, '--entrypoint=find', image,
+                               '-P', '/tmp', '-xdev', '-mindepth', '1', '-delete')
+            except (OSError, RecoveryError) as exc:
+                detail = f'recovery cleanup failed for container {container_id}: {exc}'
+                if original is None:
+                    raise RecoveryError(detail) from exc
+                print(detail, file=sys.stderr)
 
 
 def compare(expected, actual, label):
@@ -191,9 +272,6 @@ def restore_cluster(path, metadata, major, image, storage, reserve):
     preload = [e for e in ('pg_cron','vchord') if e in extensions]
     bootstrap = metadata['roles']['bootstrap']
     capacity.require(reserve, (storage, restore_estimate(metadata)))
-    # This empty bind is private to the verifier, inside the root-only scratch
-    # parent. The sticky mode lets the unprivileged PostgreSQL user initialize it.
-    storage.chmod(0o1777)
     with isolated(image, bootstrap, storage, reserve) as target:
         maintenance = 'verify_' + uuid.uuid4().hex
         cron_db = next(iter(sorted(cron_names)), maintenance)
@@ -279,8 +357,8 @@ def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUST
             raise RecoveryError('archive does not contain every configured cluster')
         count = 0
         for name, major in clusters:
-            with tempfile.TemporaryDirectory(prefix='data-recovery-db-', dir=scratch) as pgdata:
-                count += restore_cluster(root / name, inventory[name], major, images[name], Path(pgdata), reserve)
+            with managed_storage(scratch) as pgdata:
+                count += restore_cluster(root / name, inventory[name], major, images[name], pgdata, reserve)
     return {'archive': archive, 'archive_id': extracted['id'], 'database_count': count}
 
 
@@ -303,8 +381,11 @@ def main():
     return backup.run_job('restore', args.lock_file, args.state_dir, execute)
 
 
+def terminate(_signal, _frame):
+    raise RecoveryError('recovery interrupted')
+
+
 if __name__ == '__main__':
-    def terminate(_signal, _frame):
-        raise RecoveryError('recovery interrupted')
-    signal.signal(signal.SIGTERM, terminate)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, terminate)
     raise SystemExit(main())

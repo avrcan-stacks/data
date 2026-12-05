@@ -29,6 +29,11 @@ EXTENSIONS = "SELECT coalesce(json_agg(json_build_object('name',extname,'version
 class CaptureError(Exception):
     pass
 
+
+class InventoryDrift(CaptureError):
+    pass
+
+
 def docker(container, script, *args, stdout=subprocess.PIPE, stdin=None, storage=None, reserve=0):
     # Do not log stderr: server diagnostics can contain sensitive object names.
     command = ["docker", "exec"]
@@ -199,7 +204,7 @@ def capture(root, reserve_bytes, scratch=None):
                     docker(container, 'exec pg_restore --file=/dev/null', stdin=f)
         for container, _ in CLUSTERS:
             if sql(container, 'postgres', evidence.RECONCILE) != reconciled[container]:
-                raise CaptureError(f'{container}: database or global role inventory changed during capture')
+                raise InventoryDrift(f'{container}: database or global role inventory changed during capture')
         capacity.require(reserve_bytes, (stage, 0))
         write_json(stage / 'inventory.json', inventory)
         checksums = manifest(stage)
@@ -213,6 +218,8 @@ def capture(root, reserve_bytes, scratch=None):
         write_json(stage / '.capture-complete.tmp', {'at': dt.datetime.now(dt.timezone.utc).isoformat()})
         os.replace(stage / '.capture-complete.tmp', stage / 'CAPTURE_COMPLETE')
         return stage
+    except InventoryDrift as exc:
+        raise InventoryDrift(f'capture failed; staging retained at {stage}: {exc}') from exc
     except Exception as exc:
         raise CaptureError(f'capture failed; staging retained at {stage}: {exc}') from exc
 

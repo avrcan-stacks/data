@@ -4,12 +4,17 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import capacity
 import capture
 import offsite
 import integrity
@@ -22,7 +27,51 @@ def docker(*args):
                           stderr=subprocess.PIPE).stdout
 
 
+def cleanup_regressions(root, image):
+    unrelated = root / 'unrelated'
+    unrelated.mkdir()
+    sentinel = unrelated / 'keep'
+    sentinel.write_text('leave intact')
+    for mode in ('success', 'failure', 'stopped', 'signal'):
+        expected = {'failure': 'injected restore failure', 'signal': 'recovery interrupted'}.get(mode)
+        try:
+            with recovery.managed_storage(root) as storage:
+                with recovery.isolated(image, 'postgres', storage) as target:
+                    target.execute('mkdir', '-m', '700', '/tmp/recovery-space-0000')
+                    tablespace = storage / 'recovery-space-0000'
+                    metadata = tablespace.stat()
+                    assert metadata.st_uid == 999 and stat.S_IMODE(metadata.st_mode) == 0o700
+                    assert os.geteuid() != metadata.st_uid
+                    try:
+                        shutil.rmtree(tablespace)
+                    except PermissionError:
+                        pass
+                    else:
+                        raise AssertionError('host user can traverse the PostgreSQL-owned directory')
+                    target.execute('ln', '-s', str(sentinel), '/tmp/unsafe-absolute-link')
+                    target.execute('ln', '-s', '../unrelated', '/tmp/unsafe-relative-link')
+                    assert set(p.name for p in storage.iterdir()) >= {'recovery-pgdata', tablespace.name}
+                    if mode == 'failure':
+                        raise recovery.RecoveryError(expected)
+                    if mode == 'stopped':
+                        docker('kill', target.name)
+                        assert docker('inspect', '--format', '{{.State.Running}}', target.name).strip() == b'false'
+                    if mode == 'signal':
+                        os.kill(os.getpid(), signal.SIGTERM)
+        except recovery.RecoveryError as exc:
+            assert expected is not None and str(exc) == expected, str(exc)
+        else:
+            assert expected is None
+        assert not storage.exists()
+        assert sentinel.read_text() == 'leave intact'
+        assert not docker('container', 'ls', '-aq', '--filter', f'id={target.name}').strip()
+    print(f'PASS uid {os.geteuid()} cleanup of uid 999 mode-0700 PGDATA and tablespaces on success, failure, container stop and SIGTERM')
+
+
 def main():
+    if os.geteuid() in (0, 999):
+        raise RuntimeError('run the recovery fixture as a non-root host user distinct from PostgreSQL uid 999')
+    signal.signal(signal.SIGTERM, recovery.terminate)
     names = []
     runid = uuid.uuid4().hex[:12]
     try:
@@ -104,7 +153,44 @@ def main():
             integrity.verify(repo, repo_id, env)
             images = {name: docker('image','inspect','--format','{{.Id}}',image).decode().strip()
                       for (name, _), (image, _) in zip(names, IMAGES)}
-            result = recovery.recover(state, root, repo, repo_id, env, names, images)
+            cleanup_regressions(root, images[names[0][0]])
+            reserve = 32 * 1024**2
+            archive, peak = state['uncompressed_archive_bytes'], state['restore_peak_bytes']
+            disk = shutil.disk_usage(root)
+            free = reserve + capacity.DEFAULT_MARGIN + max(archive, peak)
+            # Both allocations fit in isolation but share the same disk.
+            with mock.patch.object(capacity.shutil, 'disk_usage', return_value=disk._replace(free=free)):
+                capacity.require(reserve, (root, archive))
+                capacity.require(reserve, (root, peak))
+                try:
+                    recovery.recover(state, root, repo, repo_id, env, names, images, reserve=reserve)
+                except capacity.CapacityError as exc:
+                    assert 'above configured reserve' in str(exc)
+                else:
+                    raise RuntimeError('recovery accepted insufficient reserve')
+            assert not list(root.glob('data-recovery-*'))
+            print('PASS combined extraction and restore reserve rejected on one filesystem before extraction')
+
+            run = capacity.run
+
+            def disk_pressure(command, *args, **kwargs):
+                if command[:3] == ['docker', 'exec', '-i'] and command[4] == 'pg_restore':
+                    with mock.patch.object(capacity.shutil, 'disk_usage',
+                                           side_effect=[disk, disk._replace(free=reserve)]):
+                        return run(command, *args, **kwargs)
+                return run(command, *args, **kwargs)
+
+            try:
+                with mock.patch.object(capacity, 'run', side_effect=disk_pressure):
+                    recovery.recover(state, root, repo, repo_id, env, names, images, reserve=reserve)
+            except capacity.CapacityError as exc:
+                assert 'above configured reserve' in str(exc)
+            else:
+                raise RuntimeError('restoring database accepted a reserve violation')
+            assert not list(root.glob('data-recovery-*'))
+            print('PASS reserve violation during pg_restore cleaned staging and database scratch')
+
+            result = recovery.recover(state, root, repo, repo_id, env, names, images, reserve=reserve)
             assert result['database_count'] == 9
             try:
                 recovery.recover({**state, 'manifest_sha256': '0' * 64}, root, repo, repo_id, env, names, images)
@@ -113,7 +199,7 @@ def main():
             else:
                 raise RuntimeError('invalid manifest fingerprint accepted')
             assert not list(root.glob('data-recovery-*'))
-            print('PASS PostgreSQL 16, 18, 19: 9 databases, roles/membership, ACLs, owners, extension/schema/data, remapped tablespaces, inactive cron')
+            print(f'PASS uid {os.geteuid()}, PostgreSQL 16, 18, 19: 9 databases, roles/membership, ACLs, owners, extension/schema/data, remapped tablespaces, inactive cron')
     finally:
         for name, _ in names:
             subprocess.run(['docker', 'rm', '-f', '-v', name], stdout=subprocess.DEVNULL,

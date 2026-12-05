@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -42,3 +44,17 @@ GRANT CREATE ON TABLESPACE "weird name" TO reader;
                 with recovery.isolated('sha256:' + ident, 'postgres'):
                     raise recovery.RecoveryError('injected restore failure')
             command.assert_called_with('rm', '-f', '-v', ident)
+
+    def test_cleanup_error_reports_without_hiding_original_failure(self):
+        ident = '0' * 64
+        inspect = [{'HostConfig': {'NetworkMode': 'none', 'Privileged': False,
+                                   'PortBindings': {}, 'Binds': []}, 'Mounts': []}]
+        with mock.patch.object(recovery, 'docker', side_effect=[
+                ident.encode(), json.dumps(inspect).encode(), b'', b'']), \
+             mock.patch.object(recovery, 'remove_container', side_effect=recovery.RecoveryError('daemon unavailable')), \
+             contextlib.redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaisesRegex(recovery.RecoveryError, 'injected restore failure'):
+                with recovery.isolated('sha256:' + ident, 'postgres'):
+                    raise recovery.RecoveryError('injected restore failure')
+        self.assertIn('recovery cleanup failed', errors.getvalue())
+        self.assertIn('daemon unavailable', errors.getvalue())
