@@ -26,3 +26,19 @@ jobs:
         run: shellcheck data-backup/tests/systemd-ci.sh
       - name: Validate systemd static configuration and disposable runtime
         run: bash data-backup/tests/systemd-ci.sh
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Borg
+        run: sudo apt-get update && sudo apt-get install -y borgbackup
+      - name: Build version-compatible synthetic fixture images
+        run: |
+          docker build -f Dockerfile.postgres19 -t postgres-standard-local:19.0-bookworm-vector0.8.7-cron1.6.8 .
+          docker build -f Dockerfile.postgis -t postgis-local:16-bookworm-postgis3-cron-vchord1.1.1 .
+          docker build -f Dockerfile.immich-db18 -t immich-db-local:18.7-bookworm-vector0.8.2-vchord1.1.1 .
+      - name: Exercise capture and selected database recovery
+        run: python3 data-backup/tests/synthetic_postgres.py
+      - name: Exercise the full monthly verifier against an encrypted synthetic repository
+        run: python3 data-backup/tests/synthetic_recovery.py

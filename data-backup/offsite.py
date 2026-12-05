@@ -27,8 +27,13 @@ def borg(args, env, cwd=None):
     return result.stdout
 
 def repository_id(repo, env):
+    if repo == REPOSITORY and borg(['--version'], env).strip() != b'borg 1.2.0':
+        raise OffsiteError('production Borg client version must be 1.2.0')
     try:
-        return json.loads(borg(['info', '--json', repo], env))['repository']['id']
+        info = json.loads(borg(['info', '--json', repo], env))
+        if repo == REPOSITORY and info['encryption']['mode'] != 'repokey-blake2':
+            raise OffsiteError('unexpected production Borg encryption mode')
+        return info['repository']['id']
     except (ValueError, KeyError) as exc:
         raise OffsiteError('invalid Borg repository information') from exc
 

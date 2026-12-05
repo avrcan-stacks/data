@@ -216,7 +216,11 @@ def restore_cluster(path, metadata, major, image):
             time.sleep(2)
             for db in databases:
                 if db['name'] in cron_names:
-                    compare(db['evidence']['cron'], json.loads(target.query(db['name'], evidence.CRON)), 'cron jobs')
+                    def query(statement):
+                        prefix = "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
+                        return json.loads(target.query(db['name'], prefix + statement))
+                    compare(db['evidence'], evidence.database(query, db['extensions']),
+                            'cron jobs and data after scheduler check')
                     active = target.query(db['name'], "SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cron%'")
                     if active.strip() != b'0':
                         raise RecoveryError('unexpected pg_cron worker')
@@ -258,11 +262,17 @@ def main():
     parser.add_argument('--scratch', required=True, type=Path)
     parser.add_argument('--lock-file', required=True, type=Path)
     parser.add_argument('--state-dir', required=True, type=Path)
+    parser.add_argument('--images-json', type=Path, default=(
+        Path(os.environ['DATA_BACKUP_RECOVERY_IMAGES']) if 'DATA_BACKUP_RECOVERY_IMAGES' in os.environ else None))
     args = parser.parse_args()
     def execute():
         backup.private_directory(args.scratch)
         state = json.loads((args.state_dir / 'last-success.json').read_text())
-        return recover(state, args.scratch, offsite.REPOSITORY, offsite.REPOSITORY_ID, offsite.production_env())
+        images = IMAGES if args.images_json is None else json.loads(args.images_json.read_text())
+        if set(images) != set(IMAGES):
+            raise RecoveryError('recovery image configuration must cover all three clusters')
+        return recover(state, args.scratch, offsite.REPOSITORY, offsite.REPOSITORY_ID,
+                       offsite.production_env(), images=images)
     return backup.run_job('restore', args.lock_file, args.state_dir, execute)
 
 

@@ -163,7 +163,7 @@ def main():
         atomic_json(stage / 'OFFSITE_COMPLETE', result)
         if os.environ.get('DATA_BACKUP_LOCAL_RETENTION') != 'enabled':
             return {'local_retention': 'disabled'}
-        removed = retention.local(args.staging_root, stage)
+        removed = retention.local(args.staging_root, stage, offsite.REPOSITORY_ID)
         atomic_json(args.state_dir / 'last-local-retention-success.json', {'at': utcnow(), 'removed': len(removed)})
         return {'local_retention_removed': len(removed)}
 

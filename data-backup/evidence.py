@@ -51,6 +51,20 @@ WITH namespaces AS (
  UNION ALL SELECT 'type', format('%I.%I', nspname, typname), typowner, typacl,
    typtype::text FROM pg_type JOIN namespaces n ON n.oid=typnamespace
  UNION ALL SELECT 'large_object', oid::text, lomowner, lomacl, NULL FROM pg_largeobject_metadata
+ UNION ALL SELECT 'constraint', format('%I.%I:%I',nspname,relname,conname),
+   relowner,NULL,pg_get_constraintdef(k.oid)
+   FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN namespaces n ON n.oid=c.relnamespace
+ UNION ALL SELECT 'index', format('%I.%I',nspname,relname),relowner,NULL,pg_get_indexdef(c.oid)
+   FROM pg_class c JOIN namespaces n ON n.oid=c.relnamespace WHERE relkind IN ('i','I')
+ UNION ALL SELECT 'view', format('%I.%I',nspname,relname),relowner,NULL,pg_get_viewdef(c.oid)
+   FROM pg_class c JOIN namespaces n ON n.oid=c.relnamespace WHERE relkind IN ('m','v')
+ UNION ALL SELECT 'column_default', format('%I.%I.%I',nspname,relname,attname),
+   relowner,NULL,pg_get_expr(adbin,adrelid)
+   FROM pg_attrdef d JOIN pg_class c ON c.oid=d.adrelid JOIN namespaces n ON n.oid=c.relnamespace
+   JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum=d.adnum
+ UNION ALL SELECT 'trigger', format('%I.%I:%I',nspname,relname,tgname),relowner,NULL,pg_get_triggerdef(t.oid)
+   FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN namespaces n ON n.oid=c.relnamespace
+   WHERE NOT tgisinternal
  UNION ALL SELECT 'default_acl', format('%I:%s:%s',pg_get_userbyid(defaclrole),
     coalesce((SELECT nspname FROM namespaces WHERE oid=defaclnamespace), ''),defaclobjtype),
     defaclrole, defaclacl, NULL FROM pg_default_acl

@@ -70,6 +70,7 @@ for _ in {1..16}; do
 done
 sudo test -f "$fixture/state/last-restore-success.json"
 sudo systemctl stop "$unit.timer"
+sudo systemctl reset-failed "$unit.service"
 sudo touch "$fixture/fail"
 if sudo systemctl start "$unit.service"; then
     echo 'ordinary failure unexpectedly succeeded' >&2

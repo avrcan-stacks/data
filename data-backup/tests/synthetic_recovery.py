@@ -11,6 +11,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import capture
 import offsite
+import integrity
 import recovery
 from synthetic_postgres import IMAGES
 
@@ -68,16 +69,25 @@ def main():
         with tempfile.TemporaryDirectory(prefix='data-recovery-synthetic-') as tmp:
             root = Path(tmp)
             stage = capture.capture(root / 'captures', 0)
-            env = dict(os.environ, BORG_CACHE_DIR=str(root / 'cache'), BORG_CONFIG_DIR=str(root / 'config'),
+            env = dict(os.environ, BORG_PASSPHRASE='synthetic-repository-only', BORG_CACHE_DIR=str(root / 'cache'), BORG_CONFIG_DIR=str(root / 'config'),
                        BORG_SECURITY_DIR=str(root / 'security'), BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK='yes')
             repo = str(root / 'repository')
-            subprocess.run(['borg', 'init', '--encryption=none', repo], env=env, check=True,
+            subprocess.run(['borg', 'init', '--encryption=repokey-blake2', repo], env=env, check=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             repo_id = offsite.repository_id(repo, env)
             state = offsite.archive(stage, root, repo, repo_id, env, dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc))
-            images = {name: recovery.IMAGES[service] for (name,_), service in zip(names, ('postgres','postgis','immich-db'))}
+            integrity.verify(repo, repo_id, env)
+            images = {name: docker('image','inspect','--format','{{.Id}}',image).decode().strip()
+                      for (name, _), (image, _) in zip(names, IMAGES)}
             result = recovery.recover(state, root, repo, repo_id, env, names, images)
             assert result['database_count'] == 9
+            try:
+                recovery.recover({**state, 'manifest_sha256': '0' * 64}, root, repo, repo_id, env, names, images)
+            except recovery.RecoveryError as exc:
+                assert 'manifest differs' in str(exc)
+            else:
+                raise RuntimeError('invalid manifest fingerprint accepted')
+            assert not list(root.glob('data-recovery-*'))
             print('PASS PostgreSQL 16, 18, 19: 9 databases, roles/membership, ACLs, owners, extension/schema/data, remapped tablespaces, inactive cron')
     finally:
         for name, _ in names:

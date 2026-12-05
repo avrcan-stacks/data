@@ -127,8 +127,9 @@ def capture(root, reserve_bytes):
         total = 0
         for container, major in CLUSTERS:
             for tool in ('pg_dump', 'pg_dumpall', 'pg_restore'):
-                version = docker(container, 'exec "$1" --version', tool).decode('ascii', 'strict').split()
-                if not version or version[-1].split('.')[0] != str(major):
+                version = docker(container, 'exec "$1" --version', tool).decode('ascii', 'strict')
+                match = re.search(r'\b(\d+)\.[0-9]+', version)
+                if not match or int(match[1]) != major:
                     raise CaptureError(f'{container}: incompatible {tool}')
             found = sql(container, 'postgres', DISCOVERY)
             if found['server_version_num'] // 10000 != major:
@@ -179,7 +180,10 @@ def capture(root, reserve_bytes):
                 if path.stat().st_size == 0:
                     raise CaptureError(f'{container}: empty dump')
                 with path.open('rb') as f:
-                    docker(container, 'exec pg_restore --list', stdin=f)
+                    if not docker(container, 'exec pg_restore --list', stdin=f):
+                        raise CaptureError(f'{container}: dump has no table of contents')
+                with path.open('rb') as f:
+                    docker(container, 'exec pg_restore --file=/dev/null', stdin=f)
             after = sql(container, 'postgres', DISCOVERY)
             before_names = {(x['name'], x['allow_connections']) for x in inventory[container]['databases']}
             after_names = {(x['name'], x['allow_connections']) for x in after['databases']}

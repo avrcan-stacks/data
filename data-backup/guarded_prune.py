@@ -71,6 +71,8 @@ def transaction(repository, expected_id, historical, receipts, apply=False):
     class GuardedPrune(Archiver):
         @with_repository(exclusive=True, compatibility=(Manifest.Operation.DELETE,))
         def guarded(self, args, repository, manifest, key):
+            if production and key.ARG_NAME != 'repokey-blake2':
+                raise PruneError('unexpected production repository encryption mode')
             if repository.id.hex() != expected_id:
                 raise PruneError('repository identity mismatch')
             records = list(manifest.archives.values())

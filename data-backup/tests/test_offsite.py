@@ -50,3 +50,13 @@ class RemoteCapacityTests(unittest.TestCase):
             command.return_value.stdout = b'bad output\n'
             with self.assertRaises(offsite.OffsiteError):
                 offsite.remote_space()
+
+    def test_production_repository_requires_approved_mode_and_version(self):
+        with mock.patch.object(offsite, 'borg', return_value=b'borg 1.2.1') as borg:
+            with self.assertRaisesRegex(offsite.OffsiteError, 'version'):
+                offsite.repository_id(offsite.REPOSITORY, {})
+            borg.assert_called_once_with(['--version'], {})
+        with mock.patch.object(offsite, 'borg', side_effect=[
+                b'borg 1.2.0', b'{"encryption":{"mode":"none"},"repository":{"id":"fixture"}}']):
+            with self.assertRaisesRegex(offsite.OffsiteError, 'encryption'):
+                offsite.repository_id(offsite.REPOSITORY, {})
