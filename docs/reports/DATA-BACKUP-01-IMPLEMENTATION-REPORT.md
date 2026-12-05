@@ -1,8 +1,12 @@
 # DATA-BACKUP-01 implementation report
 
-**CORRECTIONS COMPLETE — PENDING INDEPENDENT REVIEW AND HOSTED CI**
+**HOLD — separate second-review evidence pending.**
 
-The reviewed implementation at `ac97b81e5539b6a641004717fab329c01492b9ef` failed both hosted runs at the same systemd fixture step. The consolidated corrections are committed locally at `7bd9992679c9f701a1435ec6454ecf19c7112362`. The [correction report](DATA-BACKUP-01-CORRECTION-REPORT.md) supersedes the earlier test and release status below and records all seven review findings, actual remediation checks and remaining production gates. The 26 owner decisions remain unchanged.
+The second remediation is implemented and tested locally at `5857495a9d08ee5321a9b8def83f0516823aec46`. The corrected verifier recovered all nine databases across PostgreSQL 16, 18 and 19 as UID 65534. All 48 discovered tests and both disposable encrypted Borg fixtures passed. The Borg 1.2.0 production version requirement stays in effect. Notification deduplication and bounded inventory-drift retries default to disabled pending approval of the proposed intervals. Both retention defaults are disabled.
+
+The second correction report records the two reviewed hosted failures, the findings supplied in the remediation request, the verification commands and outstanding release gates. The separate second-review artifact was unavailable. The corrected SHA still requires independent review and its own hosted CI runs. [Second correction report](DATA-BACKUP-01-CORRECTION-02-REPORT.md)
+
+The original implementation evidence below records the staged work packages. The first correction addressed seven findings on `ac97b81e5539b6a641004717fab329c01492b9ef` at local commit `7bd9992679c9f701a1435ec6454ecf19c7112362`. [First correction report](DATA-BACKUP-01-CORRECTION-REPORT.md)
 
 Authorization and decision record: [avrcan-stacks/data Issue #2](https://github.com/avrcan-stacks/data/issues/2).
 
@@ -18,7 +22,7 @@ Authorization and decision record: [avrcan-stacks/data Issue #2](https://github.
 | WP-03 Monitoring and systemd | `9184481662e29dc438850b6b9e56ee3756829fb3` | Implemented. Static and application-level tests passed. Runtime manager validation is defined in hosted CI. |
 | WP-04 Documentation and acceptance | `3f07023eaac7449f26cf36c0e9dd98de4f1644f4` | Runbook complete and final local commands passed. |
 
-## Local evidence and hosted checks
+## Original implementation evidence
 
 | Exact command | Observed result |
 | --- | --- |
@@ -33,7 +37,7 @@ Authorization and decision record: [avrcan-stacks/data Issue #2](https://github.
 
 The guarded prune used real deletion within an exclusive transaction on a disposable mixed Borg repository. Verification preserved all 13 synthetic historic names and IDs, confirmed all four retention tiers, rejected a different repository ID and invalid candidates, and rolled back an interrupted deletion. Local retention exercised the daily job's success path and kept three complete sets while preserving failed staging. A failed daily run never entered cleanup. Test email used synthetic executables or mocks.
 
-Local totals are 36 unit and integration test cases and four Docker scenarios (three version smoke checks and one cross-version recovery scenario), all passed. GitHub-hosted CI is **pending**. The workflow adds ShellCheck, static unit verification, an isolated systemd fixture for catch-up, lock retry and failure propagation, and the synthetic Docker recovery suite. No implementation blocker remains. Production-data recoverability and the real Storage Box path have separate acceptance gates.
+Those original runs covered 36 unit and integration test cases and four Docker scenarios. The workflow added ShellCheck, static unit verification, an isolated systemd fixture for catch-up, lock retry and failure propagation, and the synthetic Docker recovery suite. Production-data recoverability and the Storage Box path have separate acceptance gates.
 
 ## Decision traceability
 
