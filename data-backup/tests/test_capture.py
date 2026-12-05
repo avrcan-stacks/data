@@ -1,0 +1,99 @@
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location('capture', Path(__file__).resolve().parents[1] / 'capture.py')
+capture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(capture)
+
+
+def discovery(container, database, query):
+    if query == capture.EXTENSIONS:
+        return [{'name': 'plpgsql', 'version': '1.0', 'schema': 'pg_catalog'}]
+    major = dict(capture.CLUSTERS)[container]
+    return {'server_version_num': major * 10000, 'databases': [
+        {'name': 'template0', 'allow_connections': False, 'is_template': True, 'size': 1},
+        {'name': 'postgres', 'allow_connections': True, 'is_template': False, 'size': 1},
+        {'name': 'test weird / db', 'allow_connections': True, 'is_template': False, 'size': 1}], 'tablespaces': []}
+
+
+def docker(container, script, *args, stdout=None, stdin=None):
+    if '--version' in script:
+        return ('tool ' + str(dict(capture.CLUSTERS)[container]) + '.1').encode()
+    if stdout is not None:
+        stdout.write(b'synthetic backup content')
+        return None
+    if stdin is not None:
+        if not stdin.read():
+            raise capture.CaptureError('empty')
+        return b'listing'
+    raise AssertionError(script)
+
+
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / 'staging'
+        self.sql = mock.patch.object(capture, 'sql', side_effect=discovery)
+        self.exec = mock.patch.object(capture, 'docker', side_effect=docker)
+        self.sql.start()
+        self.exec.start()
+        self.addCleanup(self.sql.stop)
+        self.addCleanup(self.exec.stop)
+
+    def test_capture_and_manifest(self):
+        stage = capture.capture(self.root, 0)
+        capture.verify(stage)
+        self.assertTrue((stage / 'CAPTURE_COMPLETE').is_file())
+        inventory = json.loads((stage / 'inventory.json').read_text())
+        self.assertEqual(len(inventory), 3)
+        self.assertEqual(inventory['postgis']['excluded'][0]['name'], 'template0')
+        self.assertEqual(inventory['postgis']['databases'][2]['name'], 'test weird / db')
+        (stage / 'postgis' / 'db-0000.dump').write_bytes(b'tampered')
+        with self.assertRaises(capture.CaptureError):
+            capture.verify(stage)
+
+    def test_failure_retains_partial_without_marker(self):
+        def fail(container, script, *args, **kwargs):
+            if 'pg_dump -U' in script:
+                raise capture.CaptureError('injected dump error')
+            return docker(container, script, *args, **kwargs)
+        with mock.patch.object(capture, 'docker', side_effect=fail):
+            with self.assertRaises(capture.CaptureError):
+                capture.capture(self.root, 0)
+        stages = list(self.root.iterdir())
+        self.assertEqual(len(stages), 1)
+        self.assertFalse((stages[0] / 'CAPTURE_COMPLETE').exists())
+
+    def test_unconnectable_database_fails_closed(self):
+        def bad(container, database, query):
+            result = discovery(container, database, query)
+            if query == capture.DISCOVERY:
+                result['databases'][2]['allow_connections'] = False
+            return result
+        with mock.patch.object(capture, 'sql', side_effect=bad):
+            with self.assertRaises(capture.CaptureError):
+                capture.capture(self.root, 0)
+
+    def test_insufficient_capacity(self):
+        with self.assertRaises(capture.CaptureError):
+            capture.capture(self.root, 10**30)
+        self.assertFalse(any(self.root.rglob('CAPTURE_COMPLETE')))
+
+    def test_version_mismatch(self):
+        with mock.patch.object(capture, 'docker', return_value=b'pg_dump 14.0'):
+            with self.assertRaises(capture.CaptureError):
+                capture.capture(self.root, 0)
+
+    def test_symlink_rejected(self):
+        stage = capture.capture(self.root, 0)
+        (stage / 'linked').symlink_to(stage / 'inventory.json')
+        with self.assertRaises(capture.CaptureError):
+            capture.verify(stage)
+
+if __name__ == '__main__':
+    unittest.main()

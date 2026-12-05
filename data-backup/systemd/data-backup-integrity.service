@@ -1,0 +1,10 @@
+[Unit]
+Description=DATA-BACKUP-01 weekly Borg integrity verification
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/stacks/data/data-backup/integrity.py --lock-file /run/lock/data-backup.lock

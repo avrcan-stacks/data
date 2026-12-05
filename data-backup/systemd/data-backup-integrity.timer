@@ -1,0 +1,10 @@
+[Unit]
+Description=DATA-BACKUP-01 weekly integrity schedule
+
+[Timer]
+OnCalendar=Sun *-*-* 05:00:00 UTC
+Persistent=true
+Unit=data-backup-integrity.service
+
+[Install]
+WantedBy=timers.target

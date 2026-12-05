@@ -1,0 +1,38 @@
+import fcntl
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+class ExecutionTests(unittest.TestCase):
+    def test_backup_lock_contention_fails_before_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_path = root / 'lock'
+            with lock_path.open('w') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = subprocess.run([sys.executable, str(ROOT / 'backup.py'), '--lock-file', str(lock_path),
+                                         '--staging-root', str(root / 'staging'), '--scratch', str(root),
+                                         '--state-dir', str(root / 'state')], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            event = json.loads(result.stderr)
+            self.assertEqual(event['event'], 'backup_failed')
+            self.assertIn('lock', event['error'])
+            self.assertFalse((root / 'staging').exists())
+
+    def test_systemd_schedules_and_lock(self):
+        daily = (ROOT / 'systemd/data-backup.timer').read_text()
+        weekly = (ROOT / 'systemd/data-backup-integrity.timer').read_text()
+        self.assertIn('OnCalendar=*-*-* 03:00:00 UTC', daily)
+        self.assertIn('Persistent=true', daily)
+        self.assertIn('OnCalendar=Sun *-*-* 05:00:00 UTC', weekly)
+        self.assertIn('Persistent=true', weekly)
+        for unit in ('data-backup.service', 'data-backup-integrity.service'):
+            self.assertIn('--lock-file /run/lock/data-backup.lock', (ROOT / 'systemd' / unit).read_text())
+
+if __name__ == '__main__':
+    unittest.main()
