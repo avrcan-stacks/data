@@ -23,6 +23,8 @@ import evidence
 import evidence_diff
 import evidence_compare
 import offsite
+import recovery_images
+from restore_errors import stderr_summary
 from retention_plan import valid_daily
 
 IMAGES = {
@@ -37,6 +39,20 @@ RECOVERY_GROUP = 65534
 
 class RecoveryError(RuntimeError):
     pass
+
+
+class RecoveryInterrupted(RecoveryError):
+    pass
+
+
+class CleanupError(RecoveryError):
+    pass
+
+
+class ComparisonFailure(RecoveryError):
+    def __init__(self, message, category):
+        super().__init__(message)
+        self.category = category
 
 
 class RestoreError(RecoveryError):
@@ -167,11 +183,11 @@ def defer_interrupts():
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
     if interrupted:
-        raise RecoveryError('recovery interrupted')
+        raise RecoveryInterrupted('recovery interrupted')
 
 
 @contextmanager
-def managed_storage(scratch):
+def managed_storage(scratch, *, strict_cleanup=False):
     backup.private_directory(scratch)
     path = Path(tempfile.mkdtemp(prefix='data-recovery-db-', dir=scratch.resolve(strict=True)))
     try:
@@ -183,8 +199,8 @@ def managed_storage(scratch):
             path.rmdir()
         except OSError as exc:
             detail = f'could not remove managed recovery scratch {path} (errno {exc.errno})'
-            if original is None:
-                raise RecoveryError(detail) from exc
+            if original is None or strict_cleanup:
+                raise CleanupError(detail) from exc
             print(detail, file=sys.stderr)
 
 
@@ -214,7 +230,7 @@ def container_group(storage, metadata):
 
 
 @contextmanager
-def isolated(image, bootstrap, storage=None, reserve=0):
+def isolated(image, bootstrap, storage=None, reserve=0, *, strict_cleanup=False):
     if not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
         raise RecoveryError('restore image must be an approved local image ID')
     nonce = uuid.uuid4().hex
@@ -250,7 +266,8 @@ def isolated(image, bootstrap, storage=None, reserve=0):
         binds = [m for m in config['Mounts'] if m['Type'] == 'bind']
         expected = [] if storage is None else [(str(storage), '/tmp', 'rprivate')]
         actual = [(m['Source'], m['Destination'], m['Propagation']) for m in binds]
-        if (actual != expected or host['NetworkMode'] != 'none' or host['Privileged'] or host['PortBindings']
+        if ((strict_cleanup and config.get('Image') != image)
+                or actual != expected or host['NetworkMode'] != 'none' or host['Privileged'] or host['PortBindings']
                 or any(m['Type'] not in ('bind', 'volume') or
                        (m['Type'] == 'volume' and not m.get('Name')) for m in config['Mounts'])
                 or host['Binds']
@@ -280,8 +297,10 @@ def isolated(image, bootstrap, storage=None, reserve=0):
                                '-P', '/tmp', '-xdev', '-mindepth', '1', '-delete')
             except (OSError, RecoveryError) as exc:
                 detail = f'recovery cleanup failed for container {container_id}: {exc}'
-                if original is None:
-                    raise RecoveryError(detail) from exc
+                if original is None or strict_cleanup:
+                    # Surface the verified container identity and scratch path for cleanup,
+                    # without allowing an unconfirmed cleanup to start another target.
+                    raise CleanupError(detail) from exc
                 print(detail, file=sys.stderr)
 
 
@@ -300,15 +319,31 @@ def compare(expected, actual, label, *, instance=None, database=None, category=N
         except Exception:
             # Never include exception text: it may contain an evidence value.
             detail['differences'] = [{'type': 'diagnostic_unavailable', 'count': 1}]
-        raise RecoveryError(f'restored {label} differs from captured evidence; '
-                            + json.dumps(detail, sort_keys=True, ensure_ascii=True))
+        raise ComparisonFailure(f'restored {label} differs from captured evidence; '
+                                + json.dumps(detail, sort_keys=True, ensure_ascii=True), category)
+
+
+def read_catalog(target, database, statement):
+    prefix = ("BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
+              "SET LOCAL standard_conforming_strings=on; ")
+    return json.loads(target.query(database, prefix + statement))
+
+
+def compare_database_metadata(target, cluster, expected, actual):
+    def query(statement):
+        return read_catalog(target, target.maintenance, statement)
+
+    if expected.keys() != actual.keys() or any(
+        not evidence_compare.database_metadata_equal(name, expected[name], actual[name], query)
+        for name in expected
+    ):
+        compare(expected, actual, 'database identities, owners and ACLs',
+                instance=cluster, category='database_metadata')
 
 
 def compare_database_evidence(target, instance, major, db, actual, label, on_mismatch=None):
     def query(statement):
-        prefix = ("BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
-                  "SET LOCAL standard_conforming_strings=on; ")
-        return json.loads(target.query(db['name'], prefix + statement))
+        return read_catalog(target, db['name'], statement)
 
     if evidence_compare.database_equal(db['evidence'], actual, major, query):
         return
@@ -328,7 +363,8 @@ def compare_database_evidence(target, instance, major, db, actual, label, on_mis
 def database_inventory(metadata):
     databases = [d for d in metadata['databases'] if d['allow_connections']]
     names = {d['name'] for d in databases}
-    if len(names) != len(databases) or names != metadata['database_metadata'].keys():
+    if (len(names) != len(databases) or names != metadata['database_metadata'].keys()
+            or any(type(db['size']) is not int or db['size'] < 0 for db in databases)):
         raise RecoveryError('incomplete database inventory')
     if {d['name'] for d in metadata['databases'] if not d['allow_connections']} != {'template0'}:
         raise RecoveryError('unsupported non-connectable database inventory')
@@ -358,17 +394,22 @@ def prepare_target(target, path, metadata, major, cron_db, preload):
     if roles_sql.count(declaration) != 1:
         raise RecoveryError('missing or ambiguous bootstrap role declaration')
     target.load(roles_sql.replace(declaration, b'\n', 1))
-    expected_roles = evidence.sorted_roles(metadata['roles'])
-    roles = json.loads(target.query(maintenance, evidence.ROLES))
-    compare(expected_roles, evidence.sorted_roles(roles), 'roles and memberships', instance=path.name, category='roles')
     space_sql, mapping = tablespace_sql((path / 'tablespaces.sql').read_text(), metadata['tablespace_metadata'])
     for location in mapping.values():
         target.execute('mkdir', '-m', '700', location)
     target.load(space_sql.encode())
-    spaces = {name: {**info, 'path': mapping[name]} for name, info in metadata['tablespace_metadata'].items()}
-    compare(spaces, json.loads(target.query(maintenance, evidence.TABLESPACES)), 'tablespaces', instance=path.name, category='tablespaces')
+    verify_globals(target, path.name, metadata, mapping)
     target.query(maintenance, 'ALTER DATABASE template1 IS_TEMPLATE false')
     return version
+
+
+def verify_globals(target, cluster, metadata, mapping):
+    roles = read_catalog(target, target.maintenance, evidence.ROLES)
+    compare(evidence.sorted_roles(metadata['roles']), evidence.sorted_roles(roles), 'roles and memberships',
+            instance=cluster, category='roles')
+    spaces = {name: {**info, 'path': mapping[name]} for name, info in metadata['tablespace_metadata'].items()}
+    compare(spaces, read_catalog(target, target.maintenance, evidence.TABLESPACES), 'tablespaces',
+            instance=cluster, category='tablespaces')
 
 
 def restore_cluster(path, metadata, major, image, storage, reserve, *, on_mismatch=None):
@@ -410,7 +451,7 @@ def restore_cluster(path, metadata, major, image, storage, reserve, *, on_mismat
                         raise RecoveryError('unexpected pg_cron worker')
         actual = json.loads(target.query(maintenance, evidence.DATABASES))
         actual.pop(maintenance)
-        compare(metadata['database_metadata'], actual, 'database identities, owners and ACLs', instance=path.name, category='database_metadata')
+        compare_database_metadata(target, path.name, metadata['database_metadata'], actual)
     return len(databases)
 
 
@@ -418,7 +459,152 @@ def restore_estimate(metadata):
     return 2 * sum(db['size'] for db in metadata['databases'] if db['allow_connections']) + capacity.GIB
 
 
-def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUSTERS, images=IMAGES, reserve=0, *, on_mismatch=None, expected_database_count=None):
+def probe_image(image, platform, scratch, reserve):
+    try:
+        # Docker resolves the exact local ID before a recovery container is created.
+        recovery_images.verify_identity(docker, image, platform)
+    except RecoveryError:
+        return None, 'image_unavailable'
+    except recovery_images.ImageError as exc:
+        return None, str(exc)
+    with managed_storage(scratch, strict_cleanup=True) as storage:
+        with isolated(image, 'backup_probe', storage, reserve, strict_cleanup=True) as target:
+            target.start('postgres', [])
+            profile = read_catalog(target, 'postgres', recovery_images.PROFILE_SQL)
+            postgis = profile['extensions'].get('postgis')
+            if postgis is not None and postgis[0] == '3.4.3':
+                target.query('postgres', 'CREATE EXTENSION postgis WITH SCHEMA public')
+                profile['legacy_postgis'] = target.query(
+                    'postgres', recovery_images.legacy_postgis_contract()).strip() == b'true'
+    return profile, 'PASS'
+
+
+def select_image(row, db, candidates, profiles):
+    try:
+        expected = recovery_images.extension_inventory(db['extensions'])
+    except recovery_images.ImageError as exc:
+        row.update(result='FAIL', phase='image_selection', extension_compatibility='FAIL',
+                   failure=str(exc))
+        return None
+    reasons = []
+    for image in candidates:
+        profile, reason = profiles[image]
+        if profile is not None:
+            reason = recovery_images.compatibility(profile, row['postgres_major'], expected)
+        if reason == 'PASS':
+            row.update(image_id=image, extension_compatibility='PASS')
+            return expected
+        reasons.append({'image_id': image, 'category': reason})
+    row.update(result='FAIL', phase='image_selection', extension_compatibility='FAIL',
+               failure='no_compatible_image', candidates=reasons)
+    return None
+
+
+def verify_one_database(target, path, metadata, major, db, on_mismatch):
+    name = db['name']
+    def query(statement):
+        return read_catalog(target, name, statement)
+
+    compare(db['extensions'], query(capture.EXTENSIONS), 'extensions',
+            instance=path.name, database=name, category='extensions')
+    compare_database_evidence(target, path.name, major, db, evidence.database(query, db['extensions']),
+                              'schema, object ACLs and data', on_mismatch)
+    if target.query(target.maintenance, 'SELECT NOT EXISTS (SELECT FROM pg_subscription WHERE subenabled)').strip() != b't':
+        raise ComparisonFailure('a restored subscription is enabled', 'scheduler')
+    if any(ext['name'] == 'pg_cron' for ext in db['extensions']):
+        time.sleep(2)
+        compare_database_evidence(target, path.name, major, db, evidence.database(query, db['extensions']),
+                                  'cron jobs and data after scheduler check', on_mismatch)
+        if target.query(name, "SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cron%'").strip() != b'0':
+            raise ComparisonFailure('unexpected pg_cron worker', 'scheduler')
+    actual = read_catalog(target, target.maintenance, evidence.DATABASES)
+    if set(actual) != {name, 'postgres', 'template1', target.maintenance}:
+        raise ComparisonFailure('unexpected databases in recovery target', 'database_metadata')
+    compare_database_metadata(target, path.name, {name: metadata['database_metadata'][name]}, {name: actual[name]})
+    _, mapping = tablespace_sql((path / 'tablespaces.sql').read_text(), metadata['tablespace_metadata'])
+    verify_globals(target, path.name, metadata, mapping)
+
+
+def attempt_database(path, metadata, major, db, row, expected, scratch, reserve, on_mismatch):
+    row.update(result='FAIL', phase='target_setup')
+    storage_created = False
+    try:
+        capacity.require(reserve, (scratch, 2 * db['size'] + capacity.GIB))
+        cron_names, preload = scheduler_settings([db])
+        with managed_storage(scratch, strict_cleanup=True) as storage:
+            storage_created = True
+            with isolated(row['image_id'], metadata['roles']['bootstrap'], storage, reserve,
+                          strict_cleanup=True) as target:
+                prepare_target(target, path, metadata, major, db['name'] if cron_names else None, preload)
+                profile = read_catalog(target, target.maintenance, recovery_images.PROFILE_SQL)
+                # The disposable probe verified legacy members in this exact
+                # image. Check defaults again without populating this target.
+                category = recovery_images.compatibility(profile, major, expected, check_legacy_contract=False)
+                if category != 'PASS':
+                    row.update(extension_compatibility='FAIL', phase='image_selection', failure=category)
+                    return
+                row['phase'] = 'pg_restore'
+                with tempfile.TemporaryFile(dir=scratch) as errors:
+                    try:
+                        target.restore(path / db['file'], stderr=errors)
+                    except RestoreError as exc:
+                        detail = stderr_summary(errors)
+                        row.update(pg_restore='FAIL', exit_status=exc.returncode, failure=detail.pop('classification'),
+                                   diagnostic=detail)
+                        return
+                row.update(pg_restore='PASS', exit_status=0, phase='evidence')
+                verify_one_database(target, path, metadata, major, db, on_mismatch)
+                row.update(evidence='PASS', result='PASS', phase='complete')
+    except CleanupError:
+        row.update(result='FAIL', cleanup='FAIL')
+        row.setdefault('failure', 'target_cleanup_failed')
+        raise
+    except (RecoveryInterrupted, capacity.CapacityError):
+        row.update(result='FAIL', failure='interrupted_or_reserve')
+        raise
+    except ComparisonFailure as exc:
+        row.update(evidence='FAIL', failure=exc.category or 'comparison_failed')
+        if exc.category == 'extensions':
+            row['extension_compatibility'] = 'FAIL'
+    except (OSError, ValueError, RecoveryError):
+        if row['phase'] == 'evidence':
+            row['evidence'] = 'FAIL'
+        row['failure'] = row['phase'] + '_failed'
+    finally:
+        if storage_created and row['cleanup'] != 'FAIL':
+            row['cleanup'] = 'PASS'
+
+
+def verify_inventory(root, inventory, clusters, images, scratch, reserve, report, record, on_mismatch):
+    platform = recovery_images.engine_platform(docker)
+    profiles = {}
+    for cluster, major in clusters:
+        rows = [row for row in report['databases'] if row['cluster'] == cluster]
+        metadata = inventory[cluster]
+        for image in images[cluster]:
+            if image in profiles:
+                continue
+            try:
+                profiles[image] = probe_image(image, platform, scratch, reserve)
+            except (CleanupError, RecoveryInterrupted, capacity.CapacityError):
+                raise
+            except (OSError, ValueError, RecoveryError):
+                profiles[image] = None, 'image_probe_failed'
+            report['image_probes'][image] = profiles[image][1]
+        for db, row in zip(database_inventory(metadata), rows):
+            started = time.monotonic()
+            try:
+                expected = select_image(row, db, images[cluster], profiles)
+                if expected is not None:
+                    attempt_database(root / cluster, metadata, major, db, row, expected, scratch, reserve, on_mismatch)
+            finally:
+                row['duration_seconds'] = round(time.monotonic() - started, 3)
+                if record is not None:
+                    record(report)
+
+
+def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUSTERS, images=IMAGES, reserve=0,
+            *, on_mismatch=None, expected_database_count=None, record=None):
     if offsite.repository_id(repository, env) != expected_id:
         raise RecoveryError('repository identity mismatch')
     archive = state['archive']
@@ -427,30 +613,72 @@ def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUST
     location = repository + '::' + archive
     capacity.require(reserve, (scratch, state['uncompressed_archive_bytes']),
                      (scratch, state['restore_peak_bytes']))
-    with tempfile.TemporaryDirectory(prefix='data-recovery-', dir=scratch) as temporary:
-        root = Path(temporary)
-        extracted = offsite.bound('extract', location, expected_id, env, root, reserve, state['archive_id'])
-        if extracted['id'] != state['archive_id']:
-            raise RecoveryError('verified archive ID changed')
-        capture.verify(root)
-        if not (root / 'CAPTURE_COMPLETE').is_file():
-            raise RecoveryError('archive has no capture completion marker')
-        if hashlib.sha256((root / 'SHA256SUMS.json').read_bytes()).hexdigest() != state['manifest_sha256']:
-            raise RecoveryError('archive manifest differs from verified backup')
-        inventory = json.loads((root / 'inventory.json').read_text())
-        if set(inventory) != {name for name, _ in clusters}:
-            raise RecoveryError('archive does not contain every configured cluster')
-        if expected_database_count is not None:
-            found_count = sum(db['allow_connections'] for cluster in inventory.values()
-                              for db in cluster['databases'])
-            if found_count != expected_database_count:
-                raise RecoveryError('diagnostic database count differs from authorization')
-        count = 0
-        for name, major in clusters:
-            with managed_storage(scratch) as pgdata:
-                options = {} if on_mismatch is None else {'on_mismatch': on_mismatch}
-                count += restore_cluster(root / name, inventory[name], major, images[name], pgdata, reserve, **options)
+    report = None
+    try:
+        with tempfile.TemporaryDirectory(prefix='data-recovery-', dir=scratch) as temporary:
+            root = Path(temporary)
+            extracted = offsite.bound('extract', location, expected_id, env, root, reserve, state['archive_id'])
+            if extracted['id'] != state['archive_id']:
+                raise RecoveryError('verified archive ID changed')
+            capture.verify(root)
+            if not (root / 'CAPTURE_COMPLETE').is_file():
+                raise RecoveryError('archive has no capture completion marker')
+            if hashlib.sha256((root / 'SHA256SUMS.json').read_bytes()).hexdigest() != state['manifest_sha256']:
+                raise RecoveryError('archive manifest differs from verified backup')
+            inventory = json.loads((root / 'inventory.json').read_text())
+            if set(inventory) != {name for name, _ in clusters} or len(inventory) != len(clusters):
+                raise RecoveryError('archive does not contain every configured cluster')
+            databases = []
+            for name, major in clusters:
+                if inventory[name]['server_version_num'] // 10000 != major:
+                    raise RecoveryError('captured PostgreSQL major differs from configuration')
+                for db in database_inventory(inventory[name]):
+                    databases.append({'cluster': name, 'postgres_major': major, 'database_token': db['file'],
+                                      'image_id': None, 'extension_compatibility': 'NOT TESTED',
+                                      'pg_restore': 'NOT TESTED', 'evidence': 'NOT TESTED', 'cleanup': 'NOT TESTED',
+                                      'duration_seconds': None, 'phase': 'pending', 'result': 'NOT TESTED'})
+            count = len(databases)
+            if (not count or ('database_count' in state and count != state['database_count'])
+                    or (expected_database_count is not None and count != expected_database_count)):
+                raise RecoveryError('database count differs from verified inventory')
+            report = {'archive': archive, 'archive_id': extracted['id'], 'expected_databases': count,
+                      'result': 'NOT TESTED', 'extraction_cleanup': 'NOT TESTED',
+                      'databases': databases, 'image_probes': {}}
+            if record is not None:
+                record(report)
+            policy = recovery_images.approved_images(images, [name for name, _ in clusters])
+            verify_inventory(root, inventory, clusters, policy, scratch, reserve, report, record, on_mismatch)
+        report['result'] = 'PASS' if all(row['result'] == 'PASS' for row in databases) else 'FAIL'
+    except Exception as exc:
+        if report is not None:
+            report.update(result='FAIL', failure=type(exc).__name__)
+        raise
+    finally:
+        if report is not None:
+            report['extraction_cleanup'] = 'FAIL' if root.exists() else 'PASS'
+            if record is not None:
+                record(report)
+    if report['result'] != 'PASS':
+        passed = sum(row['result'] == 'PASS' for row in databases)
+        raise RecoveryError(f'recovery verification failed ({passed} of {count} databases passed)')
     return {'archive': archive, 'archive_id': extracted['id'], 'database_count': count}
+
+
+def load_image_policy(path):
+    if path is None:
+        return IMAGES
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor) as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022):
+            raise RecoveryError('unsafe recovery image policy file')
+        def unique_keys(pairs):
+            policy = dict(pairs)
+            if len(policy) != len(pairs):
+                raise RecoveryError('duplicate recovery image policy key')
+            return policy
+        return json.load(source, object_pairs_hook=unique_keys)
 
 
 def main():
@@ -463,17 +691,28 @@ def main():
     args = parser.parse_args()
     def execute():
         backup.private_directory(args.scratch)
-        state = json.loads((args.state_dir / 'last-success.json').read_text())
-        images = IMAGES if args.images_json is None else json.loads(args.images_json.read_text())
-        if set(images) != set(IMAGES):
-            raise RecoveryError('recovery image configuration must cover all three clusters')
-        return recover(state, args.scratch, offsite.REPOSITORY, offsite.REPOSITORY_ID,
-                       offsite.production_env(), images=images, reserve=capacity.configured_reserve())
+        attempted = {'result': 'NOT TESTED', 'databases': [], 'phase': 'archive_validation'}
+
+        def record(report):
+            backup.atomic_json(args.state_dir / 'last-restore-report.json', report)
+            attempted.update(report)
+
+        record(attempted)
+        try:
+            state = json.loads((args.state_dir / 'last-success.json').read_text())
+            images = load_image_policy(args.images_json)
+            return recover(state, args.scratch, offsite.REPOSITORY, offsite.REPOSITORY_ID,
+                           offsite.production_env(), images=images, reserve=capacity.configured_reserve(),
+                           record=record)
+        except Exception as exc:
+            if 'archive_id' not in attempted:
+                record(dict(attempted, result='FAIL', failure=type(exc).__name__))
+            raise
     return backup.run_job('restore', args.lock_file, args.state_dir, execute)
 
 
 def terminate(_signal, _frame):
-    raise RecoveryError('recovery interrupted')
+    raise RecoveryInterrupted('recovery interrupted')
 
 
 if __name__ == '__main__':

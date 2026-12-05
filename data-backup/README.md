@@ -27,7 +27,7 @@ only when their supported parse trees match, preserving all constraint attribute
 and removing only parser source locations. Missing or unsupported parsers keep
 changed definitions fail-closed. Other evidence definitions remain exact.
 
-For schemas and supported relations, captured explicit default ACLs may match
+For databases, schemas and supported relations, captured explicit default ACLs may match
 restored NULL evidence only when a read-only catalog query proves that the
 underlying ACL is NULL and PostgreSQL's object-specific `acldefault` exactly
 matches the captured ACL, including owner/grantor/grantee and grant options.
