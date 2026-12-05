@@ -105,20 +105,84 @@ def explain(target, metadata, db, major):
     }
 
 
-def focus(root, inventory, scratch, state, reserve, images, *, restore_errors_only=False):
+def parsed_index_shape(definition):
+    def without_locations(value):
+        if isinstance(value, dict):
+            return {key: without_locations(item) for key, item in value.items()
+                    if key not in ('location', 'stmt_len', 'stmt_location')}
+        if isinstance(value, list):
+            return [without_locations(item) for item in value]
+        return value
+    from pglast.parser import parse_sql_json
+    tree = json.loads(parse_sql_json(definition))['stmts']
+    if len(tree) != 1:
+        raise ValueError('expected one index statement')
+    return without_locations(tree[0]['stmt']['IndexStmt'])
+
+
+def index_collations(tree):
+    entries = []
+    def visit(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in ('collation', 'CollateClause'):
+                    entries.append(item)
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+    visit(tree)
+    return entries
+
+
+def compare_index_definition(before, after):
+    try:
+        archived = parsed_index_shape(before)
+        restored = parsed_index_shape(after)
+    except Exception:
+        return {'parse_status': 'NOT TESTED'}
+    known_fields = {'idxname', 'relation', 'accessMethod', 'tableSpace', 'indexParams',
+                    'indexIncludingParams', 'options', 'whereClause', 'unique', 'nulls_not_distinct'}
+    differences = {key for key in archived.keys() | restored.keys() if archived.get(key) != restored.get(key)}
+    return {'parse_status': 'PASS', 'changed_fields': sorted(differences & known_fields),
+            'other_changed_fields': len(differences - known_fields),
+            'explicit_collation_clauses_match': index_collations(archived) == index_collations(restored)}
+
+
+def collation_evidence(target, db):
+    actual = query_json(target, db['name'], evidence.OBJECTS)
+    by_index = {row[1]: row[4] for row in actual if row[0] == 'index'}
+    return {'index_differences': [
+        compare_index_definition(row[4], by_index[row[1]]) for row in db['evidence']['objects']
+        if row[0] == 'index' and row[1] in by_index and row[4] != by_index[row[1]]
+    ]}
+
+
+def focus(root, inventory, scratch, state, reserve, images, *, restore_errors_only=False, collation_only=False):
     survey = [json.loads(line) for line in (state / 'survey.jsonl').read_text().splitlines()]
     originals = {(row['cluster'], row['dump']): row for row in survey}
     check(len(survey) == len(originals) == 39, 'strict survey is incomplete')
     results = []
-    output = state / ('restore-errors.json' if restore_errors_only else 'focused.json')
+    filename = 'restore-errors.json' if restore_errors_only else 'focused.json'
+    if collation_only:
+        filename = 'collation-evidence.json'
+        source = json.loads((state / 'source-catalog.json').read_text())
+        collations = {(row['cluster'], row['database']) for row in source['collation']}
+    output = state / filename
     for cluster, major in CLUSTERS.items():
         metadata = inventory[cluster]
         for db in recovery.database_inventory(metadata):
             original = originals[cluster, db['file']]
             first_error = original['strict'] == 'FAIL'
-            if not first_error and (restore_errors_only or original['evidence'] != 'FAIL'):
+            if collation_only:
+                if ((cluster, original['database']) not in collations
+                        or 'database_evidence_mismatch' not in original.get('failures', [])):
+                    continue
+            elif not first_error and (restore_errors_only or original['evidence'] != 'FAIL'):
                 continue
             def explain_result(target, selected):
+                if collation_only:
+                    return collation_evidence(target, selected)
                 return explain(target, metadata, selected, major)
             result = target_result(root / cluster, metadata, major, images[cluster], scratch,
                                    reserve, db, state, inspect_restored=explain_result, verbose=first_error)

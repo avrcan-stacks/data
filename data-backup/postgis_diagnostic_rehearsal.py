@@ -62,7 +62,7 @@ FROM spatial
 """
 
 CONFIG_TABLES = f"""
-SELECT coalesce(jsonb_agg(jsonb_build_array(e.extname,n.nspname,c.relname,u.condition)
+SELECT coalesce(jsonb_agg(jsonb_build_array(e.extname,n.nspname,c.relname,u.condition,c.relkind)
  ORDER BY e.extname,n.nspname,c.relname),'[]')::text
 FROM pg_extension e CROSS JOIN LATERAL unnest(e.extconfig,e.extcondition) u(oid,condition)
 JOIN pg_class c ON c.oid=u.oid JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -193,8 +193,13 @@ class SpatialProbeError(recovery.RecoveryError):
         self.detail = detail
 
 
-def table_signal(query, schema, table):
+def table_signal(query, schema, table, kind='r'):
     qualified = f'{recovery.identifier(schema)}.{recovery.identifier(table)}'
+    if kind == 'S':
+        return query(f"""
+            SELECT jsonb_build_array(1, encode(sha256(convert_to(
+              jsonb_build_array(last_value,is_called)::text,'UTF8')),'hex'))::text FROM {qualified}
+        """)
     return query(f"""
         SELECT jsonb_build_array(count(*), encode(sha256(convert_to(coalesce(
           string_agg(rowtext, E'\\n' ORDER BY rowtext COLLATE "C"), ''),'UTF8')),'hex'))::text
@@ -222,17 +227,20 @@ def spatial_signals(catalog_query, data_query):
         except SpatialProbeError as exc:
             failed.append({'probe': 'spatial_column_data', **exc.detail})
     config = {}
-    for extension, schema, table, _ in catalog_query(CONFIG_TABLES):
+    registration = catalog_query(CONFIG_TABLES)
+    for extension, schema, table, _, kind in registration:
         try:
-            config[schema, table] = table_signal(data_query, schema, table)
+            config[schema, table] = table_signal(data_query, schema, table, kind)
         except SpatialProbeError as exc:
-            failed.append({'probe': 'extension_configuration_data', 'extension': extension, **exc.detail})
+            failed.append({'probe': 'extension_configuration_data', 'extension': extension,
+                           'catalog_kind': kind, **exc.detail})
     try:
         srid = table_signal(data_query, 'public', 'spatial_ref_sys')
     except SpatialProbeError as exc:
         failed.append({'probe': 'spatial_reference_data', **exc.detail})
         srid = None
-    return {'columns': columns, 'data': data, 'config': config, 'srid': srid, 'failed': failed}
+    return {'columns': columns, 'data': data, 'config': config, 'registration': registration,
+            'srid': srid, 'failed': failed}
 
 
 def copy_stopped_cluster(source, destination, state):
@@ -356,6 +364,7 @@ def rehearse_upgrade(source, db, scratch, state, image, old_objects, old_spatial
                     'spatial_data_match': spatial_comparison(old_spatial, spatial, 'data', 'spatial_column_data'),
                     'extension_config_data_match': spatial_comparison(old_spatial, spatial, 'config',
                                                                       'extension_configuration_data'),
+                    'configuration_registration_match': old_spatial['registration'] == spatial['registration'],
                     'spatial_ref_sys_match': spatial_comparison(old_spatial, spatial, 'srid', 'spatial_reference_data'),
                     'spatial_probes_failed_after': spatial['failed'],
                     'samples_match': old_evidence['samples'] == post['samples'],

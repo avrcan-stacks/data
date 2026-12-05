@@ -345,7 +345,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scratch', required=True, type=Path)
     parser.add_argument('--state', required=True, type=Path)
-    parser.add_argument('--mode', choices=('survey', 'version-matched', 'source-catalog', 'archived-toc', 'focus', 'restore-errors'), default='survey')
+    parser.add_argument('--mode', choices=('survey', 'version-matched', 'source-catalog', 'archived-toc', 'focus', 'restore-errors',
+                                                 'collation-evidence'), default='survey')
     parser.add_argument('--db-preload', action='store_true', help='load only this rehearsal database’s schedulers')
     args = parser.parse_args()
     os.umask(0o077)
@@ -375,10 +376,11 @@ def main():
                 if args.mode == 'source-catalog':
                     source_probe(inventory, args.state)
                 current_image_probe(root, inventory, args.scratch, args.state, reserve, images['postgis'])
-            elif args.mode in ('focus', 'restore-errors'):
+            elif args.mode in ('focus', 'restore-errors', 'collation-evidence'):
                 from postgis_diagnostic_focus import focus
                 focus(root, inventory, args.scratch, args.state, reserve, images,
-                      restore_errors_only=args.mode == 'restore-errors')
+                      restore_errors_only=args.mode == 'restore-errors',
+                      collation_only=args.mode == 'collation-evidence')
             else:
                 survey(root, inventory, args.scratch, args.state, reserve, images)
     except Exception as exc:

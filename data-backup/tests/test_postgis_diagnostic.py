@@ -148,6 +148,13 @@ class RehearsalTests(unittest.TestCase):
                               'object': 'st_hasz', 'exit_status': 3},
                              rehearsal.alter_extension(target, 'fixture', 'postgis', Path(temporary)))
 
+    def test_topology_configuration_sequence_has_a_separate_state_probe(self):
+        query = mock.Mock(return_value=[1, 'synthetic-digest'])
+        self.assertEqual([1, 'synthetic-digest'], rehearsal.table_signal(query, 'topology', 'sequence', 'S'))
+        statement = query.call_args.args[0]
+        self.assertIn('last_value,is_called', statement)
+        self.assertIn('"topology"."sequence"', statement)
+
     def test_privilege_delta_records_removed_grants_and_changed_surviving_grants(self):
         before = [['routine', 'retired', 'owner', ['grantee=X/owner'], 'f'],
                   ['routine', 'replacement', 'owner', ['grantee=X/owner'], 'f']]
@@ -170,6 +177,15 @@ class RehearsalTests(unittest.TestCase):
 
 
 class FocusTests(unittest.TestCase):
+    def test_index_collation_probe_distinguishes_index_keys_and_collation_clauses(self):
+        before = 'CREATE INDEX ix ON private_table (a COLLATE "C")'
+        after = 'CREATE INDEX ix ON private_table (a COLLATE "C" DESC)'
+        self.assertEqual({'parse_status': 'PASS', 'changed_fields': ['indexParams'],
+                          'other_changed_fields': 0, 'explicit_collation_clauses_match': True},
+                         focus.compare_index_definition(before, after))
+        different = focus.compare_index_definition(before, after.replace('"C"', '"POSIX"'))
+        self.assertFalse(different['explicit_collation_clauses_match'])
+
     def test_database_metadata_default_is_proven_without_grant_values_in_summary(self):
         target = recovery.Cluster('fixture', 'postgres')
         before = ['owner', False, True, -1, 'UTF8', 'C', 'C', 'c', None, 'pg_default', ['=Tc/owner']]
