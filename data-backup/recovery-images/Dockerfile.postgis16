@@ -1,31 +1,36 @@
-ARG POSTGIS_BASE=postgis-local:16-bookworm-postgis3-cron-vchord1.1.1
-FROM ${POSTGIS_BASE}
+FROM ghcr.io/tensorchord/vchord-postgres:pg16-v1.1.1@sha256:5abd2ad6fa35befa780fbfbea26e649be96a53c7992e0a7f1b90c83330773206 AS vchord_ext
+FROM postgres:16.13-bookworm@sha256:57c55aefb81a937d21171b7c2266264b5552cb1a4f90459bbdfc417a36883a4d
 
-ARG TARGETARCH
+# Debian's dated snapshot fixes the dependency closure. PGDG may only supply
+# the named, version-pinned extensions. Release signatures remain mandatory.
 RUN --mount=type=secret,id=pgdg_ca,required=true,mode=0444 set -eux; \
-    test "${TARGETARCH:-amd64}" = amd64; \
     test "$(dpkg --print-architecture)" = amd64; \
     . /etc/os-release; \
     test "$VERSION_CODENAME" = bookworm; \
-    postgres --version | grep -Eq ' 16[.]'; \
-    package_version=3.6.2+dfsg-1.pgdg12+1; \
-    pgdg_key=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc; \
-    test -s "$pgdg_key"; \
-    printf 'deb [arch=amd64 signed-by=%s] https://apt-archive.postgresql.org/pub/repos/apt bookworm-pgdg-archive main\n' \
-        "$pgdg_key" > /tmp/pgdg-recovery.list; \
-    apt-get -o Acquire::https::CaInfo=/run/secrets/pgdg_ca -o Dir::Etc::sourcelist=/tmp/pgdg-recovery.list -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update; \
-    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::CaInfo=/run/secrets/pgdg_ca -o Dir::Etc::sourcelist=/tmp/pgdg-recovery.list \
-        -o Dir::Etc::sourceparts=- install -y --allow-downgrades --no-install-recommends \
-        "postgresql-16-postgis-3=$package_version" \
-        "postgresql-16-postgis-3-scripts=$package_version"; \
-    for package in postgresql-16-postgis-3 postgresql-16-postgis-3-scripts; do \
-        test "$(dpkg-query -W -f='${Version}' "$package")" = "$package_version"; \
-    done; \
-    for name in postgis postgis_topology postgis_tiger_geocoder; do \
-        test "$(sed -n "s/^default_version *= *'\([^']*\)'$/\1/p" \
-            "$(pg_config --sharedir)/extension/$name.control")" = 3.6.2; \
-    done; \
-    ldd "$(pg_config --pkglibdir)/postgis-3.so" > /tmp/recovery-libraries; \
-    ! grep -F 'not found' /tmp/recovery-libraries; \
-    rm -f /tmp/pgdg-recovery.list /tmp/recovery-libraries; \
+    test "$(postgres --version)" = "postgres (PostgreSQL) 16.13 (Debian $PG_VERSION)"; \
+    printf '%s\n' \
+        'deb [arch=amd64 signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt-archive.postgresql.org/pub/repos/apt bookworm-pgdg-archive main' \
+        'deb [arch=amd64 signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://snapshot.debian.org/archive/debian/20261204T000000Z/ bookworm main' \
+        'deb [arch=amd64 signed-by=/usr/share/keyrings/debian-archive-keyring.gpg check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261204T000000Z/ bookworm-security main' \
+        > /tmp/pgdg-recovery.list; \
+    printf '%s\n' \
+        'Package: postgresql-16-postgis-3 postgresql-16-postgis-3-scripts postgresql-16-cron postgresql-16-pgvector' \
+        'Pin: origin apt-archive.postgresql.org' 'Pin-Priority: 500' '' \
+        'Package: *' 'Pin: origin apt-archive.postgresql.org' 'Pin-Priority: -1' \
+        > /tmp/pgdg-recovery.pref; \
+    mkdir /tmp/pgdg-recovery.d; \
+    recovery_apt() { apt-get -o Acquire::https::CaInfo=/run/secrets/pgdg_ca \
+        -o Dir::Etc::sourcelist=/tmp/pgdg-recovery.list -o Dir::Etc::sourceparts=/tmp/pgdg-recovery.d \
+        -o Dir::Etc::preferences=/tmp/pgdg-recovery.pref -o Dir::Etc::preferencesparts=/tmp/pgdg-recovery.d "$@"; }; \
+    recovery_apt -o APT::Update::Error-Mode=any update; \
+    DEBIAN_FRONTEND=noninteractive recovery_apt install -y --no-install-recommends \
+        postgresql-16-postgis-3=3.6.2+dfsg-1.pgdg12+1 \
+        postgresql-16-postgis-3-scripts=3.6.2+dfsg-1.pgdg12+1 \
+        postgresql-16-cron=1.6.7-2.pgdg12+1 postgresql-16-pgvector=0.8.2-1.pgdg12+1; \
+    rm -f /tmp/pgdg-recovery.list /tmp/pgdg-recovery.pref; \
+    rmdir /tmp/pgdg-recovery.d; \
     rm -rf /var/lib/apt/lists/*
+
+COPY --from=vchord_ext /usr/lib/postgresql/16/lib/vchord.so /usr/lib/postgresql/16/lib/vchord.so
+COPY --from=vchord_ext /usr/share/postgresql/16/extension/vchord.control /usr/share/postgresql/16/extension/vchord.control
+COPY --from=vchord_ext /usr/share/postgresql/16/extension/vchord--*.sql /usr/share/postgresql/16/extension/

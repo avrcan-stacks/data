@@ -46,8 +46,12 @@ jobs:
       - name: Build version-compatible synthetic fixture images
         run: |
           docker build -f Dockerfile.postgres19 -t postgres-standard-local:19.0-bookworm-vector0.8.7-cron1.6.8 .
-          docker build -f Dockerfile.postgis -t postgis-local:16-bookworm-postgis3-cron-vchord1.1.1 .
           docker build -f Dockerfile.immich-db18 -t immich-db-local:18.7-bookworm-vector0.8.2-vchord1.1.1 .
+      - name: Build the exact PostgreSQL 16 recovery fixtures without cache
+        run: |
+          bash data-backup/recovery-images/build-postgis16.sh 3.4.3 data-backup-ci-postgis:3.4.3
+          bash data-backup/recovery-images/build-postgis16.sh 3.6.2 data-backup-ci-postgis:3.6.2
+          docker image tag data-backup-ci-postgis:3.6.2 postgis-local:16-bookworm-postgis3-cron-vchord1.1.1
       - name: Exercise representation comparisons on PostgreSQL 16, 18 and 19
         run: python3 data-backup/tests/synthetic_evidence_compare.py
       - name: Exercise capture and selected database recovery
@@ -57,14 +61,6 @@ jobs:
           test "$(id -u)" -ne 0
           test "$(id -u)" -ne 999
           python3 data-backup/tests/synthetic_recovery.py
-      - name: Build and verify exact PostGIS recovery images
-        run: |
-          legacy_base='postgis/postgis@sha256:44126d872ac91993766c341e369c539e8196614321765d36a6f1bab0419a5fa5'
-          docker pull --platform linux/amd64 "$legacy_base"
-          legacy_parent=$(docker image inspect --format '{{.Id}}' "$legacy_base")
-          modern_parent=$(docker image inspect --format '{{.Id}}' postgis-local:16-bookworm-postgis3-cron-vchord1.1.1)
-          bash data-backup/recovery-images/build-postgis16.sh "$legacy_parent" 3.4.3 data-backup-ci-postgis:3.4.3
-          bash data-backup/recovery-images/build-postgis16.sh "$modern_parent" 3.6.2 data-backup-ci-postgis:3.6.2
       - name: Exercise mixed-version strict recovery and failure reporting
         run: |
           python3 data-backup/tests/synthetic_recovery_postgis.py \

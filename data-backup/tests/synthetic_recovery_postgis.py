@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import capture
 import offsite
 import recovery
-from recovery_images import IMAGE_ID
+from recovery_images import IMAGE_ID, PROFILE_SQL, legacy_postgis_contract, verify_identity
 
 
 OLD_ACL = 'public._st_concavehull(geometry)'
@@ -56,11 +56,11 @@ def docker(*args):
 
 
 @contextmanager
-def source(name, image):
+def source(name, image, *settings):
     docker('run', '-d', '--pull=never', '--network=none', '--name', name,
            '--security-opt=no-new-privileges', '--tmpfs', '/tmp:rw,mode=1777,size=256m',
            '-e', 'PGDATA=/tmp/pgdata', '-e', 'POSTGRES_USER=postgres',
-           '-e', 'POSTGRES_PASSWORD=synthetic-only', image, '-c', 'listen_addresses=')
+           '-e', 'POSTGRES_PASSWORD=synthetic-only', image, '-c', 'listen_addresses=', *settings)
     try:
         # The entrypoint starts a temporary server. Wait for the final postmaster.
         for _ in range(60):
@@ -88,6 +88,67 @@ def sql(name, database, statement):
         state = match[1].decode('ascii') if match else 'unknown'
         raise RuntimeError(f'synthetic SQL failed (SQLSTATE {state})')
     return outcome.stdout
+
+
+def verify_image(image, version):
+    verify_identity(docker, image, ('linux', 'amd64'))
+    legacy = version == '3.4.3'
+    codename = 'bullseye' if legacy else 'bookworm'
+    gdal = 'libgdal28' if legacy else 'libgdal32'
+    name = f'data-backup-synth-image-{uuid.uuid4().hex[:12]}'
+    database = 'extension_probe'
+    preload = 'pg_cron' if legacy else 'pg_cron,vchord'
+    expected = {
+        'postgis': (version, []),
+        'postgis_raster': (version, ['postgis']),
+        'postgis_sfcgal': (version, ['postgis']),
+        'postgis_topology': (version, ['postgis']),
+        'fuzzystrmatch': ('1.2', []),
+        'postgis_tiger_geocoder': (version, ['fuzzystrmatch', 'postgis']),
+        'pg_cron': ('1.6', []),
+        'vector': ('0.8.2', []),
+    }
+    if not legacy:
+        expected['vchord'] = ('1.1.1', ['vector'])
+    libraries = ['postgis-3', 'postgis_raster-3', 'postgis_sfcgal-3', 'postgis_topology-3',
+                 'fuzzystrmatch', 'pg_cron', 'vector']
+    if not legacy:
+        libraries.append('vchord')
+    with source(name, image, '-c', f'shared_preload_libraries={preload}',
+                '-c', 'cron.launch_active_jobs=off', '-c', f'cron.database_name={database}'):
+        provenance = docker('exec', name, 'sh', '-ec', '''
+            . /etc/os-release
+            test "$VERSION_CODENAME" = "$1"
+            postgres --version
+            dpkg-query -W postgresql-16 postgresql-client-16 libpq5 \
+                postgresql-16-postgis-3 postgresql-16-postgis-3-scripts \
+                postgresql-16-cron postgresql-16-pgvector libc6 "$2" libsfcgal1 libgeos-c1v5
+            shift 2
+            for library do
+                links=$(ldd "$(pg_config --pkglibdir)/$library.so")
+                if printf '%s\\n' "$links" | grep -q 'not found'; then
+                    printf '%s\\n' "$links" >&2
+                    exit 1
+                fi
+            done
+        ''', 'verify-image', codename, gdal, *libraries)
+        sql(name, 'postgres', f'CREATE DATABASE {database} TEMPLATE template0')
+        assert sql(name, database, 'SHOW server_version_num').strip() == b'160013'
+        profile = json.loads(sql(name, database, PROFILE_SQL))
+        assert profile['major'] == 16
+        if legacy:
+            assert 'vchord' not in profile['extensions']
+        for extension, (extension_version, dependencies) in expected.items():
+            default, _, required = profile['extensions'][extension]
+            assert (default, sorted(required)) == (extension_version, dependencies), extension
+            sql(name, database, f'CREATE EXTENSION {extension}')
+        installed = {ext['name']: ext['version'] for ext in
+                     json.loads(sql(name, database, capture.EXTENSIONS))}
+        assert all(installed[extension] == spec[0] for extension, spec in expected.items())
+        if legacy:
+            assert sql(name, database, legacy_postgis_contract()).strip() == b'true'
+        print(f'PASS {image} linux/amd64 {codename}: {installed}', flush=True)
+        print(provenance.decode().strip(), flush=True)
 
 
 def seed(name, databases, version):
@@ -267,4 +328,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if not all(IMAGE_ID.fullmatch(image) for image in (args.legacy_image, args.modern_image)):
         parser.error('fixtures require immutable image IDs')
+    verify_image(args.legacy_image, '3.4.3')
+    verify_image(args.modern_image, '3.6.2')
     exercise(args.legacy_image, args.modern_image)
