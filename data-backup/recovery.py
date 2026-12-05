@@ -379,6 +379,7 @@ def restore_cluster(path, metadata, major, image, storage, reserve, *, on_mismat
     with isolated(image, bootstrap, storage, reserve) as target:
         cron_db = next(iter(sorted(cron_names)), None)
         prepare_target(target, path, metadata, major, cron_db, preload)
+        maintenance = target.maintenance
         for db in databases:
             if db['name'] in cron_names and db['name'] != cron_db:
                 target.execute('pg_ctl', '-D', '/tmp/recovery-pgdata', '-w', 'stop', '-m', 'fast')
