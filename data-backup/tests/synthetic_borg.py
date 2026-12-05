@@ -5,7 +5,6 @@ import getpass
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -14,27 +13,49 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guarded_prune
 import offsite
 
-SECRET_NAME = re.compile(r'PASS|KEY|SECRET|TOKEN|CREDENTIAL', re.IGNORECASE)
-DIAGNOSTIC_LIMIT = 300
+# This fixture owns both the diagnostic vocabulary and the permitted identifiers.
+# Never forward stderr, even after redaction: worker exceptions may contain secrets.
+WORKER_DIAGNOSTICS = {
+    'repository identity mismatch': 'REPOSITORY_IDENTITY_MISMATCH',
+    'unexpected repository encryption mode': 'UNEXPECTED_ENCRYPTION_MODE',
+    'unsupported Borg client version': 'UNSUPPORTED_BORG_VERSION',
+    'invalid expected repository ID': 'INVALID_REPOSITORY_ID',
+    'invalid expected archive ID': 'INVALID_ARCHIVE_ID',
+    'verified archive ID changed': 'ARCHIVE_ID_CHANGED',
+    'archive has no valid uncompressed size': 'INVALID_ARCHIVE_SIZE',
+    'unsafe archive member': 'UNSAFE_ARCHIVE_MEMBER',
+    'archive outside managed namespace': 'ARCHIVE_OUTSIDE_NAMESPACE',
+    'Borg create failed or warned (exit 1)': 'BORG_CREATE_WARNING',
+    'Borg create failed or warned (exit 2)': 'BORG_CREATE_ERROR',
+    'Borg extract failed or warned (exit 1)': 'BORG_EXTRACT_WARNING',
+    'Borg extract failed or warned (exit 2)': 'BORG_EXTRACT_ERROR',
+    'KeyError': 'WORKER_KEY_ERROR',
+}
+UNKNOWN_DIAGNOSTIC = 'UNKNOWN_WORKER_DIAGNOSTIC'
+EMPTY_DIAGNOSTIC = 'NO_WORKER_DIAGNOSTIC'
+FIXTURE_ACTIONS = {'create': 'create', 'extract': 'extract'}
+FIXTURE_ARCHIVES = {f'data-daily-20250101T0000{index:02d}Z':
+                    f'data-daily-20250101T0000{index:02d}Z' for index in range(7)}
 
 
-def worker_diagnostic(stderr, environ=None):
-    """Return the worker's last stderr line with secret environment values removed."""
-    environ = os.environ if environ is None else environ
-    lines = [line.strip() for line in (stderr or '').splitlines() if line.strip()]
-    line = lines[-1] if lines else '(no worker diagnostic)'
-    secrets = sorted((value for name, value in environ.items()
-                      if SECRET_NAME.search(name) and len(value) >= 4), key=len, reverse=True)
-    for value in secrets:
-        line = line.replace(value, '[redacted]')
-    if len(line) > DIAGNOSTIC_LIMIT:
-        line = line[:DIAGNOSTIC_LIMIT] + '...'
-    return line
+def worker_diagnostic(stderr):
+    """Classify an exact worker message; all returned text is fixture-owned."""
+    if stderr is None or stderr == '':
+        return EMPTY_DIAGNOSTIC
+    if not isinstance(stderr, str) or len(stderr) > 300:
+        return UNKNOWN_DIAGNOSTIC
+    # Accept only the one optional LF emitted by print(), not arbitrary whitespace,
+    # prefixes, traceback lines, embedded controls or a recognized last line.
+    message = stderr[:-1] if stderr.endswith('\n') else stderr
+    return WORKER_DIAGNOSTICS.get(message, UNKNOWN_DIAGNOSTIC)
 
 
-def worker_failure(action, name, result, environ=None):
-    return (f'borg_bound {action} {name} failed (exit {result.returncode}): '
-            f'{worker_diagnostic(result.stderr, environ)}')
+def worker_failure(action, name, result):
+    action_label = FIXTURE_ACTIONS.get(action, 'unknown-action')
+    archive_label = FIXTURE_ARCHIVES.get(name, 'unknown-archive')
+    code = result.returncode if type(result.returncode) is int else 'unknown'
+    return (f'borg_bound {action_label} {archive_label} failed (exit {code}): '
+            f'{worker_diagnostic(result.stderr)}')
 
 
 def require_identity():
