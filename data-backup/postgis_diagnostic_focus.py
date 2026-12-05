@@ -105,22 +105,23 @@ def explain(target, metadata, db, major):
     }
 
 
-def focus(root, inventory, scratch, state, reserve, images):
+def focus(root, inventory, scratch, state, reserve, images, *, restore_errors_only=False):
     survey = [json.loads(line) for line in (state / 'survey.jsonl').read_text().splitlines()]
     originals = {(row['cluster'], row['dump']): row for row in survey}
     check(len(survey) == len(originals) == 39, 'strict survey is incomplete')
     results = []
+    output = state / ('restore-errors.json' if restore_errors_only else 'focused.json')
     for cluster, major in CLUSTERS.items():
         metadata = inventory[cluster]
         for db in recovery.database_inventory(metadata):
             original = originals[cluster, db['file']]
             first_error = original['strict'] == 'FAIL'
-            if original['evidence'] != 'FAIL' and not first_error:
+            if not first_error and (restore_errors_only or original['evidence'] != 'FAIL'):
                 continue
             def explain_result(target, selected):
                 return explain(target, metadata, selected, major)
             result = target_result(root / cluster, metadata, major, images[cluster], scratch,
                                    reserve, db, state, inspect_restored=explain_result, verbose=first_error)
             results.append(result)
-            backup.atomic_json(state / 'focused.json', results)
+            backup.atomic_json(output, results)
             print(json.dumps(result, sort_keys=True), flush=True)

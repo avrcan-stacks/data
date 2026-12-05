@@ -42,6 +42,10 @@ CONFLICTING = {'st_asgeojson(record,text,integer,boolean,text)',
                'st_hasm(geometry)', 'st_hasz(geometry)'}
 OBJECTS = OBSOLETE | CONFLICTING
 OBJECT_NAMES = {signature.partition('(')[0] for signature in OBJECTS}
+KNOWN_ARGUMENT = re.compile(
+    r'(?:(?:[a-z_][a-z0-9_]*|"[^"]+")\s+)?(?:(?:pg_catalog|public)\.)?'
+    r'(record|text|integer|boolean|geometry|timestamp(?: without time zone)?)'
+)
 SAFE_EXTENSIONS = set(POSTGIS) | {'plpgsql', 'fuzzystrmatch', 'pg_cron', 'vector', 'vchord', 'pg_trgm',
                                  'uuid-ossp', 'unaccent', 'pgcrypto', 'btree_gist', 'earthdistance'}
 VERSION = re.compile(r'[0-9]{1,3}(?:\.[0-9]{1,3}){0,3}')
@@ -91,10 +95,13 @@ def historical_object(text):
     if not match:
         match = re.match(r'^function "([a-z_]+)" ', text)
         return match[1] if match and match[1] in OBJECT_NAMES else None
-    arguments = ','.join(arg.strip().removeprefix('public.').removeprefix('pg_catalog.')
-                         .replace('timestamp without time zone', 'timestamp')
-                         for arg in match[2].split(','))
-    candidate = f'{match[1]}({arguments})'
+    arguments = []
+    for arg in match[2].split(',') if match[2] else []:
+        known = KNOWN_ARGUMENT.fullmatch(arg.strip())
+        if not known:
+            return None
+        arguments.append(known[1].replace('timestamp without time zone', 'timestamp'))
+    candidate = f'{match[1]}({",".join(arguments)})'
     return candidate if candidate in OBJECTS else None
 
 
@@ -113,7 +120,8 @@ def stderr_summary(stream):
             break
         line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
         toc = TOC.fullmatch(line)
-        progress = line.removeprefix('pg_restore: creating ') if line.startswith('pg_restore: creating ') else ''
+        progress = next((line.removeprefix(prefix) for prefix in
+                         ('pg_restore: creating ', 'pg_restore: executing ') if line.startswith(prefix)), '')
         if toc or progress:
             descriptor = toc[2] if toc else progress
             if toc:
@@ -137,10 +145,27 @@ def stderr_summary(stream):
             detail['classification'] = 'dump_format_error'
         else:
             detail['classification'] = 'other_pg_restore_error'
-        obj = historical_object(descriptor) or historical_object(reason)
+        obj = historical_object(reason)
+        if obj not in OBJECTS:
+            obj = historical_object(descriptor) or obj
+        # Read a bounded number of subsequent lines to identify the failed
+        # command, since --exit-on-error can omit the TOC diagnostic.
+        for _ in range(8):
+            follow = stream.readline(8193)
+            if not follow or len(follow) > 8192 or follow.startswith(b'pg_restore: error:'):
+                break
+            if not follow.startswith(b'Command was: '):
+                continue
+            command = follow[13:].decode('utf-8', errors='replace')
+            if re.match(r'^CREATE (?:OR REPLACE )?FUNCTION ', command):
+                detail['phase'] = 'pre-data/function'
+                obj = historical_object(command) or obj
+            elif re.match(r'^(?:GRANT|REVOKE) [A-Z ,]+ ON (?:FUNCTION|PROCEDURE) ', command):
+                detail['phase'] = 'post-data/acl'
+                obj = historical_object(command) or obj
+            break
         if obj:
             detail['object'] = obj
-        # A routine name alone does not establish extension membership.
         return detail
     return detail
 
@@ -204,20 +229,52 @@ def compare_evidence(target, path, metadata, major, db, row, is_cron):
     return failures
 
 
-def target_result(path, metadata, major, image, scratch, reserve, db, state, *, inspect_restored=None, verbose=False):
+def setup_failure(target, exc):
+    operation = re.fullmatch(r'isolated Docker (initdb|pg_ctl|psql|createdb|mkdir) failed \(exit (\d+)\)',
+                             str(exc))
+    if not operation:
+        if str(exc).startswith('restored roles and memberships differs'):
+            return {'operation': 'roles_comparison'}
+        if str(exc).startswith('restored tablespaces differs'):
+            return {'operation': 'tablespace_comparison'}
+        return {'operation': 'unknown_setup'}
+    details = {'operation': operation[1], 'exit_status': int(operation[2])}
+    if operation[1] == 'pg_ctl':
+        try:
+            server_log = target.execute('head', '-c', '16384', '/tmp/recovery-server.log').decode(errors='replace')
+        except recovery.RecoveryError:
+            return details
+        if re.search(r'(?:FATAL|ERROR):.*(?:could not access file|could not load library)', server_log):
+            details['reason'] = 'preload_library_unavailable'
+        elif re.search(r'(?:FATAL|ERROR):.*(?:configuration parameter|outside the valid range)', server_log):
+            details['reason'] = 'server_setting_rejected'
+        else:
+            details['reason'] = 'unclassified_startup_error'
+        details['preload_mentions'] = sorted(ext for ext in ('pg_cron', 'vchord') if ext in server_log)
+    return details
+
+
+def target_result(path, metadata, major, image, scratch, reserve, db, state, *, inspect_restored=None, verbose=False, database_preload=False):
     row = {'cluster': path.name, 'database': db_token(path.name, db), 'dump': db['file'],
            'source_version_num': metadata['server_version_num'], 'strict': 'NOT TESTED',
            'evidence': 'NOT TESTED', 'extension_defaults': 'NOT TESTED'}
     cron_names, preload = recovery.scheduler_settings(recovery.database_inventory(metadata))
+    if database_preload:
+        cron_names, preload = recovery.scheduler_settings([db])
     is_cron = db['name'] in cron_names
     cron_db = db['name'] if is_cron else next(iter(sorted(cron_names)), None)
     phase = 'isolated_setup'
     started = time.monotonic()
+    target = None
     try:
         capacity.require(reserve, (scratch, 2 * db['size'] + capacity.GIB))
         with recovery.managed_storage(scratch) as storage:
             with recovery.isolated(image, metadata['roles']['bootstrap'], storage, reserve) as target:
-                row['target_version_num'] = recovery.prepare_target(target, path, metadata, major, cron_db, preload)
+                try:
+                    row['target_version_num'] = recovery.prepare_target(target, path, metadata, major, cron_db, preload)
+                except recovery.RecoveryError as exc:
+                    row['setup'] = setup_failure(target, exc)
+                    raise
                 phase = 'extension_preflight'
                 row['extension_defaults'] = extension_compatibility(target, db)
                 phase = 'pg_restore'
@@ -245,6 +302,8 @@ def target_result(path, metadata, major, image, scratch, reserve, db, state, *, 
         if type(exc).__name__ == 'RecoveryError' and str(exc) == 'recovery interrupted':
             raise
         row.update(phase=phase, classification='diagnostic_probe_failed', error_type=type(exc).__name__)
+        if phase == 'isolated_setup' and target is None:
+            row['setup'] = setup_failure(target, exc)
         if phase == 'evidence':
             row['evidence'] = 'FAIL'
         if phase == 'isolated_cleanup' or any(scratch.glob('data-recovery-db-*')):
@@ -254,8 +313,11 @@ def target_result(path, metadata, major, image, scratch, reserve, db, state, *, 
     return row
 
 
-def survey(root, inventory, scratch, state, reserve, images, *, version_matched=False, inspect_restored=None):
-    output = state / ('version-matched.jsonl' if version_matched else 'survey.jsonl')
+def survey(root, inventory, scratch, state, reserve, images, *, version_matched=False, inspect_restored=None, database_preload=False):
+    filename = 'survey.jsonl'
+    if version_matched:
+        filename = 'version-matched-db-preload.jsonl' if database_preload else 'version-matched.jsonl'
+    output = state / filename
     done = {}
     if output.exists():
         for line in output.read_text().splitlines():
@@ -271,7 +333,7 @@ def survey(root, inventory, scratch, state, reserve, images, *, version_matched=
             print(f'start {cluster} PG{major} {db_token(cluster, db)} {db["file"]}', flush=True)
             image = OLD_IMAGE if version_matched else images[cluster]
             row = target_result(root / cluster, metadata, major, image, scratch, reserve, db, state,
-                                inspect_restored=inspect_restored)
+                                inspect_restored=inspect_restored, database_preload=database_preload)
             with output.open('a') as log:
                 log.write(json.dumps(row, sort_keys=True) + '\n')
                 log.flush()
@@ -283,7 +345,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scratch', required=True, type=Path)
     parser.add_argument('--state', required=True, type=Path)
-    parser.add_argument('--mode', choices=('survey', 'version-matched', 'source-catalog', 'focus'), default='survey')
+    parser.add_argument('--mode', choices=('survey', 'version-matched', 'source-catalog', 'archived-toc', 'focus', 'restore-errors'), default='survey')
+    parser.add_argument('--db-preload', action='store_true', help='load only this rehearsal database’s schedulers')
     args = parser.parse_args()
     os.umask(0o077)
     for path in (args.scratch, args.state):
@@ -300,19 +363,22 @@ def main():
             if 'DATA_BACKUP_RECOVERY_IMAGES' in values:
                 images = json.loads(private_file(Path(values['DATA_BACKUP_RECOVERY_IMAGES'])))
             check(set(images) == set(CLUSTERS), 'wrong recovery image mapping')
+            check(not args.db_preload or args.mode == 'version-matched', 'database preloads are rehearsal-only')
             if args.mode == 'version-matched':
                 from postgis_diagnostic_rehearsal import inspect_matched
                 def rehearse(target, db):
                     return inspect_matched(target, db, args.scratch, args.state, images['postgis'])
                 survey(root, inventory, args.scratch, args.state, reserve, images,
-                       version_matched=True, inspect_restored=rehearse)
-            elif args.mode == 'source-catalog':
+                       version_matched=True, inspect_restored=rehearse, database_preload=args.db_preload)
+            elif args.mode in ('source-catalog', 'archived-toc'):
                 from postgis_diagnostic_rehearsal import current_image_probe, source_probe
-                source_probe(inventory, args.state)
+                if args.mode == 'source-catalog':
+                    source_probe(inventory, args.state)
                 current_image_probe(root, inventory, args.scratch, args.state, reserve, images['postgis'])
-            elif args.mode == 'focus':
+            elif args.mode in ('focus', 'restore-errors'):
                 from postgis_diagnostic_focus import focus
-                focus(root, inventory, args.scratch, args.state, reserve, images)
+                focus(root, inventory, args.scratch, args.state, reserve, images,
+                      restore_errors_only=args.mode == 'restore-errors')
             else:
                 survey(root, inventory, args.scratch, args.state, reserve, images)
     except Exception as exc:

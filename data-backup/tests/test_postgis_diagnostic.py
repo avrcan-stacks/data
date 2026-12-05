@@ -49,6 +49,17 @@ class RestoreDiagnosticTests(unittest.TestCase):
         self.assertEqual({'phase': 'pre-data/function', 'classification': 'duplicate_function',
                           'object': 'st_hasz(geometry)'}, actual)
 
+    def test_grant_command_refines_phase_and_strips_parameter_name(self):
+        actual = self.summarize(
+            'pg_restore: creating CONSTRAINT "private"\n'
+            'pg_restore: error: could not execute query: ERROR:  '
+            'function private_name() does not exist\n'
+            'Command was: GRANT ALL ON FUNCTION public._st_concavehull(geom public.geometry) '
+            'TO private_role;\n'
+        )
+        self.assertEqual({'phase': 'post-data/acl', 'classification': 'undefined_function',
+                          'object': '_st_concavehull(geometry)'}, actual)
+
     def test_nonallowlisted_context_never_echoes_sql_identifiers_or_values(self):
         actual = self.summarize(
             'WARNING: collation version mismatch\n'
