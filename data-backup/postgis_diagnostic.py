@@ -113,9 +113,11 @@ def stderr_summary(stream):
             break
         line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
         toc = TOC.fullmatch(line)
-        if toc:
-            descriptor = toc[2]
-            detail['toc_entry'] = int(toc[1])
+        progress = line.removeprefix('pg_restore: creating ') if line.startswith('pg_restore: creating ') else ''
+        if toc or progress:
+            descriptor = toc[2] if toc else progress
+            if toc:
+                detail['toc_entry'] = int(toc[1])
             kind = next((kind for kind in KINDS if descriptor.startswith(kind + ' ')), None)
             if kind:
                 detail['phase'] = RESTORE_KINDS[kind]
@@ -127,6 +129,8 @@ def stderr_summary(stream):
         if marker:
             reason = marker[1]
             detail['classification'] = postgres_error(reason)
+            if detail['phase'] == 'pg_restore' and detail['classification'] == 'duplicate_function':
+                detail['phase'] = 'pre-data/function'
         elif reason.startswith(('connection to server', 'could not connect to database')):
             detail['classification'] = 'database_connection_error'
         elif reason.startswith(('unsupported version', 'did not find magic string', 'input file is too short')):
@@ -142,7 +146,8 @@ def stderr_summary(stream):
 
 
 def query_json(target, database, statement):
-    prefix = 'BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; '
+    prefix = ('BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; '
+              'SET LOCAL standard_conforming_strings=on; ')
     return json.loads(target.query(database, prefix + statement))
 
 
@@ -199,7 +204,7 @@ def compare_evidence(target, path, metadata, major, db, row, is_cron):
     return failures
 
 
-def target_result(path, metadata, major, image, scratch, reserve, db, state, *, after_exact=None):
+def target_result(path, metadata, major, image, scratch, reserve, db, state, *, inspect_restored=None, verbose=False):
     row = {'cluster': path.name, 'database': db_token(path.name, db), 'dump': db['file'],
            'source_version_num': metadata['server_version_num'], 'strict': 'NOT TESTED',
            'evidence': 'NOT TESTED', 'extension_defaults': 'NOT TESTED'}
@@ -220,7 +225,7 @@ def target_result(path, metadata, major, image, scratch, reserve, db, state, *, 
                 # exception output even if Docker, PostgreSQL, or the classifier fails.
                 with tempfile.TemporaryFile(dir=state) as errors:
                     try:
-                        target.restore(path / db['file'], stderr=errors)
+                        target.restore(path / db['file'], stderr=errors, verbose=verbose)
                     except recovery.RestoreError as exc:
                         row.update(stderr_summary(errors), strict='FAIL', exit_status=exc.returncode)
                         return row
@@ -228,9 +233,9 @@ def target_result(path, metadata, major, image, scratch, reserve, db, state, *, 
                 phase = 'evidence'
                 failures = compare_evidence(target, path, metadata, major, db, row, is_cron)
                 row.update(evidence='FAIL' if failures else 'PASS', failures=failures)
-                if after_exact is not None:
+                if inspect_restored is not None:
                     phase = 'rehearsal'
-                    row['rehearsal'] = after_exact(target, db)
+                    row['rehearsal'] = inspect_restored(target, db)
                 phase = 'isolated_cleanup'
     except capacity.CapacityError:
         row.update(phase=phase, classification='capacity_stop')
@@ -249,7 +254,7 @@ def target_result(path, metadata, major, image, scratch, reserve, db, state, *, 
     return row
 
 
-def survey(root, inventory, scratch, state, reserve, images, *, version_matched=False, after_exact=None):
+def survey(root, inventory, scratch, state, reserve, images, *, version_matched=False, inspect_restored=None):
     output = state / ('version-matched.jsonl' if version_matched else 'survey.jsonl')
     done = {}
     if output.exists():
@@ -266,7 +271,7 @@ def survey(root, inventory, scratch, state, reserve, images, *, version_matched=
             print(f'start {cluster} PG{major} {db_token(cluster, db)} {db["file"]}', flush=True)
             image = OLD_IMAGE if version_matched else images[cluster]
             row = target_result(root / cluster, metadata, major, image, scratch, reserve, db, state,
-                                after_exact=after_exact)
+                                inspect_restored=inspect_restored)
             with output.open('a') as log:
                 log.write(json.dumps(row, sort_keys=True) + '\n')
                 log.flush()
@@ -278,7 +283,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scratch', required=True, type=Path)
     parser.add_argument('--state', required=True, type=Path)
-    parser.add_argument('--mode', choices=('survey', 'version-matched', 'source-catalog'), default='survey')
+    parser.add_argument('--mode', choices=('survey', 'version-matched', 'source-catalog', 'focus'), default='survey')
     args = parser.parse_args()
     os.umask(0o077)
     for path in (args.scratch, args.state):
@@ -300,11 +305,14 @@ def main():
                 def rehearse(target, db):
                     return inspect_matched(target, db, args.scratch, args.state, images['postgis'])
                 survey(root, inventory, args.scratch, args.state, reserve, images,
-                       version_matched=True, after_exact=rehearse)
+                       version_matched=True, inspect_restored=rehearse)
             elif args.mode == 'source-catalog':
                 from postgis_diagnostic_rehearsal import current_image_probe, source_probe
                 source_probe(inventory, args.state)
                 current_image_probe(root, inventory, args.scratch, args.state, reserve, images['postgis'])
+            elif args.mode == 'focus':
+                from postgis_diagnostic_focus import focus
+                focus(root, inventory, args.scratch, args.state, reserve, images)
             else:
                 survey(root, inventory, args.scratch, args.state, reserve, images)
     except Exception as exc:

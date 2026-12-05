@@ -135,11 +135,14 @@ class Cluster:
         if checks.strip() != b't':
             raise RecoveryError('scheduler isolation settings differ')
 
-    def restore(self, dump, *, stderr=subprocess.DEVNULL):
+    def restore(self, dump, *, stderr=subprocess.DEVNULL, verbose=False):
+        command = ['docker', 'exec', '-i', self.name, 'pg_restore', '-w', '--exit-on-error',
+                   '--create', '--clean', '--if-exists', '-U', self.bootstrap, '-d', self.maintenance]
+        if verbose:
+            command.append('--verbose')
         with dump.open('rb') as stream:
             outcome = capacity.run(
-                ['docker', 'exec', '-i', self.name, 'pg_restore', '-w', '--exit-on-error',
-                 '--create', '--clean', '--if-exists', '-U', self.bootstrap, '-d', self.maintenance],
+                command,
                 [self.storage], reserve=self.reserve, stdin=stream,
                 stdout=subprocess.DEVNULL, stderr=stderr)
         if outcome.returncode:

@@ -9,6 +9,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import postgis_diagnostic as diagnostic
 import postgis_diagnostic_rehearsal as rehearsal
+import postgis_diagnostic_focus as focus
 import recovery
 
 
@@ -38,6 +39,15 @@ class RestoreDiagnosticTests(unittest.TestCase):
         )
         self.assertEqual({'phase': 'post-data/acl', 'classification': 'undefined_function',
                           'toc_entry': 294, 'object': '_st_concavehull(geometry)'}, actual)
+
+    def test_verbose_creation_context_sets_function_phase_and_exact_signature(self):
+        actual = self.summarize(
+            'pg_restore: creating FUNCTION "public.st_hasz(public.geometry)"\n'
+            'pg_restore: error: could not execute query: ERROR:  '
+            'function "st_hasz" already exists with same argument types\n'
+        )
+        self.assertEqual({'phase': 'pre-data/function', 'classification': 'duplicate_function',
+                          'object': 'st_hasz(geometry)'}, actual)
 
     def test_nonallowlisted_context_never_echoes_sql_identifiers_or_values(self):
         actual = self.summarize(
@@ -136,6 +146,30 @@ class RehearsalTests(unittest.TestCase):
             'st_hasz(geometry)': {'owner_extension': 'standalone', 'explicit_acl': False,
                                   'direct_nonmember_dependents': 1},
         }, rehearsal.function_summary(lambda _: rows))
+
+
+class FocusTests(unittest.TestCase):
+    def test_database_metadata_default_is_proven_without_grant_values_in_summary(self):
+        target = recovery.Cluster('fixture', 'postgres')
+        before = ['owner', False, True, -1, 'UTF8', 'C', 'C', 'c', None, 'pg_default', ['=Tc/owner']]
+        after = [*before[:-1], None]
+        with mock.patch.object(focus, 'query_json', side_effect=[
+            {'private_database': after}, ['owner', True, before[-1]]
+        ]):
+            self.assertEqual({'changed_fields': ['acl'], 'acl': 'captured_default_equals_target_catalog_null'},
+                             focus.database_difference(target, 'private_database', before))
+
+    def test_routine_default_and_missing_nondefault_grants_remain_distinguishable(self):
+        left = [['routine', 'private_1(geometry)', 'owner', ['=X/owner'], 'f'],
+                ['routine', 'private_2(geometry)', 'owner', ['other=X/owner'], 'f']]
+        right = [[*row[:3], None, row[4]] for row in left]
+        proof = {row[1]: ['owner', True, ['=X/owner'], 'postgis'] for row in right}
+        with mock.patch.object(focus, 'routine_acl_defaults', return_value=proof):
+            self.assertEqual({
+                'changed_object_fields': {'routine/acl': 2},
+                'explanations': {'routine_captured_default_equals_target_catalog_null/postgis': 1,
+                                 'routine_explicit_acl_missing_in_restored_catalog/postgis': 1},
+            }, focus.object_explanation(None, left, right, 16))
 
 
 if __name__ == '__main__':
