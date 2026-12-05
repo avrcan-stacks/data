@@ -5,11 +5,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import sys
 from unittest import mock
 
 spec = importlib.util.spec_from_file_location('retention_plan', Path(__file__).resolve().parents[1] / 'retention_plan.py')
 retention = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(retention)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import retention as retention_apply
 
 
 class RetentionUnitTests(unittest.TestCase):
@@ -67,6 +70,14 @@ class RetentionIntegrationTests(unittest.TestCase):
             self.assertEqual(result['daily_archive_count'], 9)
             self.assertFalse(result['applied'])
             self.assertIn('Would prune', result['borg_plan'])
+            with mock.patch.dict(os.environ, env, clear=True):
+                removed = retention_apply.prune_disposable(str(repo), info['repository']['id'])
+            self.assertGreater(removed, 0)
+            final = json.loads(borg('list', '--json', str(repo)))['archives']
+            historical_before = {a['name']: a['id'] for a in before if a['name'].startswith('historic-')}
+            historical_after = {a['name']: a['id'] for a in final if a['name'].startswith('historic-')}
+            self.assertEqual(historical_before, historical_after)
+            self.assertTrue(all(a['name'].startswith(('historic-', 'data-daily-')) for a in final))
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,10 @@
+[Unit]
+Description=DATA-BACKUP-01 hourly status monitor
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=data-backup-monitor.service
+
+[Install]
+WantedBy=timers.target

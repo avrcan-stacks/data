@@ -52,24 +52,32 @@ def main():
             except BlockingIOError as exc:
                 raise RuntimeError('another backup operation holds the lock') from exc
             stage = capture.capture(args.staging_root, 80 * 1024**3)
+            args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            atomic_json(args.state_dir / 'last-local-success.json', {
+                'at': dt.datetime.now(dt.timezone.utc).isoformat(), 'local_stage': str(stage)})
             result = offsite.archive(stage, args.scratch, offsite.REPOSITORY, offsite.REPOSITORY_ID, env)
             inventory = json.loads((stage / 'inventory.json').read_text())
             result.update({'at': dt.datetime.now(dt.timezone.utc).isoformat(),
                            'duration_seconds': round(time.monotonic() - start, 3),
                            'database_count': sum(sum(1 for db in cluster['databases'] if db['allow_connections']) for cluster in inventory.values()),
                            'local_stage': str(stage)})
-            args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             atomic_json(stage / 'OFFSITE_COMPLETE', result)
             atomic_json(args.state_dir / 'last-success.json', result)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (OSError, RuntimeError, ValueError, KeyError, capture.CaptureError, offsite.OffsiteError) as exc:
         event = {'event': 'backup_failed', 'error': str(exc), 'duration_seconds': round(time.monotonic() - start, 3)}
+        event['at'] = dt.datetime.now(dt.timezone.utc).isoformat()
         try:
             event['notification_sent'] = notify(args.recipient, str(exc))
         except (OSError, ValueError, RuntimeError) as notify_exc:
             event['notification_sent'] = False
             event['notification_error'] = str(notify_exc)
+        try:
+            args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            atomic_json(args.state_dir / 'last-failure.json', event)
+        except (OSError, RuntimeError) as state_exc:
+            event['state_error'] = str(state_exc)
         print(json.dumps(event, sort_keys=True), file=sys.stderr)
         return 1
 
