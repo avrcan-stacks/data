@@ -220,7 +220,7 @@ def target_result(path, metadata, major, image, scratch, reserve, db, state, *, 
                 phase = 'evidence'
                 failures = compare_evidence(target, path, metadata, major, db, row, is_cron)
                 row.update(evidence='FAIL' if failures else 'PASS', failures=failures)
-                if after_exact is not None and not failures:
+                if after_exact is not None:
                     phase = 'rehearsal'
                     row['rehearsal'] = after_exact(target, db)
                 phase = 'isolated_cleanup'
@@ -270,7 +270,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--scratch', required=True, type=Path)
     parser.add_argument('--state', required=True, type=Path)
-    parser.add_argument('--mode', choices=('survey', 'version-matched'), default='survey')
+    parser.add_argument('--mode', choices=('survey', 'version-matched', 'source-catalog'), default='survey')
     args = parser.parse_args()
     os.umask(0o077)
     for path in (args.scratch, args.state):
@@ -289,8 +289,14 @@ def main():
             check(set(images) == set(CLUSTERS), 'wrong recovery image mapping')
             if args.mode == 'version-matched':
                 from postgis_diagnostic_rehearsal import inspect_matched
+                def rehearse(target, db):
+                    return inspect_matched(target, db, args.scratch, args.state, images['postgis'])
                 survey(root, inventory, args.scratch, args.state, reserve, images,
-                       version_matched=True, after_exact=inspect_matched)
+                       version_matched=True, after_exact=rehearse)
+            elif args.mode == 'source-catalog':
+                from postgis_diagnostic_rehearsal import current_image_probe, source_probe
+                source_probe(inventory, args.state)
+                current_image_probe(root, inventory, args.scratch, args.state, reserve, images['postgis'])
             else:
                 survey(root, inventory, args.scratch, args.state, reserve, images)
     except Exception as exc:

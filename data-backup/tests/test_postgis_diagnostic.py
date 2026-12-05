@@ -8,6 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import postgis_diagnostic as diagnostic
+import postgis_diagnostic_rehearsal as rehearsal
 import recovery
 
 
@@ -76,6 +77,49 @@ class RestoreDiagnosticTests(unittest.TestCase):
                 self.assertIs(errors, command.call_args.kwargs['stderr'])
             self.assertIn('--exit-on-error', command.call_args.args[0])
             self.assertIn('--create', command.call_args.args[0])
+
+
+class RehearsalTests(unittest.TestCase):
+    def test_toc_reconciliation_counts_known_function_signatures_without_filtering_dump(self):
+        target = recovery.Cluster('fixture', 'postgres', '/private')
+        listing = (
+            b'12; 0 0 ACL public FUNCTION _st_concavehull(geometry) private_role\n'
+            b'13; 1255 124 FUNCTION public st_hasz(geometry) private_role\n'
+            b'14; 0 0 ACL public FUNCTION st_hasz(geometry) private_role\n'
+            b'15; 1255 457 FUNCTION public st_private(geometry) private_role\n'
+        )
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(recovery.capacity, 'run') as command:
+            dump = Path(temporary) / 'db-0001.dump'
+            dump.write_bytes(b'unchanged')
+            command.return_value = subprocess.CompletedProcess([], 0, listing)
+            self.assertEqual({
+                'obsolete_acl': ['_st_concavehull(geometry)'],
+                'conflicting_function': ['st_hasz(geometry)'],
+                'acl_on_conflicting_signature': ['st_hasz(geometry)'],
+            }, rehearsal.toc_matches(target, dump))
+            self.assertEqual('--list', command.call_args.args[0][-1])
+            self.assertEqual(b'unchanged', dump.read_bytes())
+
+    def test_privilege_delta_records_removed_grants_and_changed_surviving_grants(self):
+        before = [['routine', 'retired', 'owner', ['grantee=X/owner'], 'f'],
+                  ['routine', 'replacement', 'owner', ['grantee=X/owner'], 'f']]
+        after = [['routine', 'replacement', 'other_owner', None, 'f']]
+        self.assertEqual({'owners_changed': 1, 'acl_changed_on_surviving_objects': 1,
+                          'removed_objects_with_explicit_acl': 1},
+                         rehearsal.privilege_delta(before, after))
+
+    def test_known_signatures_have_extension_membership_and_exact_argument_types(self):
+        rows = [['lockrow', 'text, text, text, timestamp without time zone', 'postgis', True, 2],
+                ['st_hasz', 'public.geometry', None, False, 1],
+                ['st_hasz', 'integer', None, False, 0],
+                ['private_routine', 'integer', None, False, 0]]
+        self.assertEqual({
+            'lockrow(text,text,text,timestamp)': {'owner_extension': 'postgis', 'explicit_acl': True,
+                                                   'direct_nonmember_dependents': 2},
+            'st_hasz(geometry)': {'owner_extension': 'standalone', 'explicit_acl': False,
+                                  'direct_nonmember_dependents': 1},
+        }, rehearsal.function_summary(lambda _: rows))
 
 
 if __name__ == '__main__':
