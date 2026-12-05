@@ -73,8 +73,12 @@ jobs:
         env:
           BORG_VERSION: ${{ matrix.version }}
         run: |
+          # The runner's numeric UID has no passwd entry in the image. Borg
+          # records a user name in archive metadata, so give it one explicitly.
+          test "$(id -u)" -ne 0
           docker run --rm --pull=never --network=none --cap-drop=ALL \
             --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
+            --env USER=data-backup-ci --env LOGNAME=data-backup-ci --env HOME=/tmp \
             --mount "type=bind,src=$PWD/data-backup,dst=/fixture,readonly,bind-recursive=disabled" \
             "data-backup-test-borg:$BORG_VERSION" /usr/bin/python3 -B \
             /fixture/tests/synthetic_borg.py --expected-version "$BORG_VERSION"

@@ -29,6 +29,10 @@ IMAGES = {
     'immich-db': 'sha256:f03c22cfc33cb739d7f8e05b3723b5011ee6b69bf7b3243905ddd0632938e6e3',
 }
 
+# Unprivileged group (nogroup) for root-run verifier scratch binds.
+RECOVERY_GROUP = 65534
+
+
 class RecoveryError(RuntimeError):
     pass
 
@@ -183,6 +187,21 @@ def remove_container(container_id):
             raise
 
 
+def container_group(storage, metadata):
+    """Choose the scratch group the container joins, never granting group 0."""
+    if metadata.st_gid == 0:
+        if os.geteuid() != 0:
+            raise RecoveryError('recovery scratch must not belong to group 0')
+        # A root verifier's primary group is 0. Hand only this new, empty,
+        # verified directory to an unprivileged group so the container does not
+        # receive supplementary group 0. The private parent still blocks host access.
+        os.chown(storage, -1, RECOVERY_GROUP, follow_symlinks=False)
+        metadata = storage.lstat()
+        if metadata.st_gid != RECOVERY_GROUP:
+            raise RecoveryError('could not assign the recovery scratch group')
+    return metadata
+
+
 @contextmanager
 def isolated(image, bootstrap, storage=None, reserve=0):
     if not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
@@ -200,6 +219,7 @@ def isolated(image, bootstrap, storage=None, reserve=0):
             raise RecoveryError('invalid managed recovery scratch directory')
         if any(c in str(storage) for c in (':', ',', '\n', '"')):
             raise RecoveryError('unsupported disposable storage path')
+        metadata = container_group(storage, metadata)
         options += ['--group-add', str(metadata.st_gid), '--mount',
                     f'type=bind,src={storage},dst=/tmp,bind-propagation=rprivate,bind-recursive=disabled']
         # The private parent controls access. The sticky bind lets postgres
@@ -223,6 +243,7 @@ def isolated(image, bootstrap, storage=None, reserve=0):
                 or any(m['Type'] not in ('bind', 'volume') or
                        (m['Type'] == 'volume' and not m.get('Name')) for m in config['Mounts'])
                 or host['Binds']
+                or {'0', 'root'} & set(host.get('GroupAdd') or [])
                 or set(config.get('NetworkSettings', {}).get('Networks', {})) - {'none'}):
             raise RecoveryError('restore environment is not isolated')
         # A failed start may already have launched the container.

@@ -58,3 +58,46 @@ GRANT CREATE ON TABLESPACE "weird name" TO reader;
                     raise recovery.RecoveryError('injected restore failure')
         self.assertIn('recovery cleanup failed', errors.getvalue())
         self.assertIn('daemon unavailable', errors.getvalue())
+
+
+class RecoveryGroupTests(unittest.TestCase):
+    """R3: a root verifier must not grant the container supplementary group 0."""
+
+    def test_root_scratch_is_handed_to_unprivileged_group(self):
+        storage = Path('/fixture/data-recovery-db-x')
+        reassigned = mock.Mock(st_gid=recovery.RECOVERY_GROUP)
+        with mock.patch.object(recovery.os, 'geteuid', return_value=0), \
+             mock.patch.object(recovery.os, 'chown') as chown, \
+             mock.patch.object(Path, 'lstat', return_value=reassigned):
+            result = recovery.container_group(storage, mock.Mock(st_gid=0))
+        chown.assert_called_once_with(storage, -1, recovery.RECOVERY_GROUP, follow_symlinks=False)
+        self.assertEqual(recovery.RECOVERY_GROUP, result.st_gid)
+        self.assertNotEqual(0, recovery.RECOVERY_GROUP)
+
+    def test_failed_group_reassignment_is_rejected(self):
+        with mock.patch.object(recovery.os, 'geteuid', return_value=0), \
+             mock.patch.object(recovery.os, 'chown'), \
+             mock.patch.object(Path, 'lstat', return_value=mock.Mock(st_gid=0)):
+            with self.assertRaisesRegex(recovery.RecoveryError, 'scratch group'):
+                recovery.container_group(Path('/fixture/x'), mock.Mock(st_gid=0))
+
+    def test_non_root_group_is_unchanged_and_group_zero_refused(self):
+        metadata = mock.Mock(st_gid=1001)
+        with mock.patch.object(recovery.os, 'chown') as chown:
+            self.assertIs(metadata, recovery.container_group(Path('/fixture/x'), metadata))
+            chown.assert_not_called()
+            with mock.patch.object(recovery.os, 'geteuid', return_value=1001):
+                with self.assertRaisesRegex(recovery.RecoveryError, 'group 0'):
+                    recovery.container_group(Path('/fixture/x'), mock.Mock(st_gid=0))
+            chown.assert_not_called()
+
+    def test_container_with_group_zero_is_rejected_and_removed(self):
+        ident = '0' * 64
+        inspect = [{'HostConfig': {'NetworkMode': 'none', 'Privileged': False, 'PortBindings': {},
+                                   'Binds': [], 'GroupAdd': ['0']}, 'Mounts': []}]
+        with mock.patch.object(recovery, 'docker', side_effect=[
+                ident.encode(), json.dumps(inspect).encode(), b'']) as command:
+            with self.assertRaisesRegex(recovery.RecoveryError, 'not isolated'):
+                with recovery.isolated('sha256:' + ident, 'postgres'):
+                    self.fail('a container with supplementary group 0 was accepted')
+            command.assert_called_with('rm', '-f', '-v', ident)

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise locked backup and retention against a disposable encrypted Borg repository."""
 import argparse
+import getpass
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,39 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guarded_prune
 import offsite
+
+SECRET_NAME = re.compile(r'PASS|KEY|SECRET|TOKEN|CREDENTIAL', re.IGNORECASE)
+DIAGNOSTIC_LIMIT = 300
+
+
+def worker_diagnostic(stderr, environ=None):
+    """Return the worker's last stderr line with secret environment values removed."""
+    environ = os.environ if environ is None else environ
+    lines = [line.strip() for line in (stderr or '').splitlines() if line.strip()]
+    line = lines[-1] if lines else '(no worker diagnostic)'
+    secrets = sorted((value for name, value in environ.items()
+                      if SECRET_NAME.search(name) and len(value) >= 4), key=len, reverse=True)
+    for value in secrets:
+        line = line.replace(value, '[redacted]')
+    if len(line) > DIAGNOSTIC_LIMIT:
+        line = line[:DIAGNOSTIC_LIMIT] + '...'
+    return line
+
+
+def worker_failure(action, name, result, environ=None):
+    return (f'borg_bound {action} {name} failed (exit {result.returncode}): '
+            f'{worker_diagnostic(result.stderr, environ)}')
+
+
+def require_identity():
+    """Borg records the user name in archive metadata. Fail clearly if it cannot be resolved."""
+    if os.geteuid() == 0:
+        raise SystemExit('run the Borg integration fixture as a non-root user')
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError) as exc:
+        raise SystemExit(f'uid {os.geteuid()} has no resolvable user name; set USER and LOGNAME '
+                         f'or use an account with a passwd entry ({type(exc).__name__})') from exc
 
 
 def exercise(root, version):
@@ -45,9 +80,12 @@ def exercise(root, version):
         result = subprocess.run(args, cwd=stage if action == 'create' else extract,
                                 capture_output=True, text=True)
         if rejection:
-            assert result.returncode == 1 and rejection in result.stderr.splitlines(), result.stderr
+            if result.returncode != 1 or rejection not in result.stderr.splitlines():
+                raise AssertionError(f'expected rejection {rejection!r}; '
+                                     + worker_failure(action, name, result))
             return None
-        result.check_returncode()
+        if result.returncode:
+            raise AssertionError(worker_failure(action, name, result))
         return json.loads(result.stdout)['id']
 
     assert borg('--version').strip() == f'borg {version}'
@@ -116,5 +154,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--expected-version', required=True, choices=('1.2.0', '1.2.8'))
     args = parser.parse_args()
+    print(f'Borg fixture identity: uid {os.geteuid()}, user {require_identity()}')
     with tempfile.TemporaryDirectory(prefix='data-backup-borg-test-', dir='/tmp') as tmp:
         exercise(Path(tmp), args.expected_version)
