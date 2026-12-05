@@ -1,6 +1,8 @@
 # DATA-BACKUP-01 implementation report
 
-**IMPLEMENTATION COMPLETE — PENDING REVIEW AND CI**
+**CORRECTIONS COMPLETE — PENDING INDEPENDENT REVIEW AND HOSTED CI**
+
+The reviewed implementation at `ac97b81e5539b6a641004717fab329c01492b9ef` failed both hosted runs at the same systemd fixture step. The consolidated corrections are committed locally at `7bd9992679c9f701a1435ec6454ecf19c7112362`. The [correction report](DATA-BACKUP-01-CORRECTION-REPORT.md) supersedes the earlier test and release status below and records all seven review findings, actual remediation checks and remaining production gates. The 26 owner decisions remain unchanged.
 
 Authorization and decision record: [avrcan-stacks/data Issue #2](https://github.com/avrcan-stacks/data/issues/2).
 
