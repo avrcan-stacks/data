@@ -1,0 +1,293 @@
+DATA-BACKUP-02 — RESTORE EVIDENCE ROOT CAUSE ANALYSIS
+Incident: 2026-12-05 18:20:50 UTC
+Baseline: f8049ecd0dd045872ba4edff8856201902a863ba
+Related issue: https://github.com/avrcan-stacks/data/issues/2
+Branch: fix/data-backup-restore-evidence
+Worktree: /tmp/data-backup-restore-evidence
+Disposition: investigation complete; proposed changes uncommitted; STOP.
+
+1. CONCLUSION AND EVIDENCE LIMITS
+
+The production root cause is NOT CONFIRMED. The supplied exception establishes
+that the baseline's complete database evidence dictionaries compared unequal.
+It does not identify the source instance, database, category or differing object.
+Neither backup corruption nor a defective equality rule is established.
+
+A concrete session-setting asymmetry was confirmed in source and reproduced
+using synthetic PostgreSQL 16 data in a new disposable container with the exact
+baseline PostGIS image. Capture explicitly normalizes timezone in every evidence
+transaction. Recovery sets UTC at server startup but does not normalize timezone
+in each evidence connection. Restored database/role settings can override the
+startup default. In the fixture, a database timezone of Europe/Zagreb changed the
+JSON representation of one timestamptz row and therefore its sample digest.
+Stored rows and object evidence were identical. The strict comparison rejected
+it, and capture-normalized repeated queries matched. No dump/restore was needed
+for this mechanism test; it compares two query contexts over the same synthetic
+table. This does NOT establish that the failed production database has timestamp
+samples, an overriding timezone, or the same mismatch category.
+
+No production database connection, database contents, backup payload, archive
+inventory payload, secret file, production journal or installed code was read.
+Only the provided error, baseline repository sources, historical repository
+records, GitHub issue/comments, public PostgreSQL documentation and synthetic
+fixtures informed this report. Installed production revision/image overrides
+were not checked. Conclusions about control flow assume the supplied baseline
+and failure location describe the executed revision.
+
+2. HOW EVIDENCE IS CAPTURED AND COMPARED
+
+capture.py:
+- Discovers configured postgres/19, postgis/16 and immich-db/18 instances.
+- Captures globals/roles/tablespaces and associated catalog metadata separately.
+- Opens an exported REPEATABLE READ, READ ONLY snapshot for each database.
+- Every evidence query imports that same snapshot and sets statement_timeout,
+  timezone UTC, datestyle ISO/YMD and search_path pg_catalog.
+- Extension evidence, object evidence, representative samples and cron evidence
+  are collected using that snapshot. pg_dump -Fc --create imports the same
+  snapshot using --snapshot while its exporting transaction remains open.
+- Reconciliation before/after covers database/global-role/member/settings/
+  parameter-ACL/tablespace catalogs. It is not a reconciliation of every local
+  object definition or all application data. No cross-database atomic snapshot
+  is promised. Reverted catalog changes can evade boundary reconciliation.
+- Manifests and verified archive/receipt IDs protect artifact identity; they do
+  not prove logical equivalence of a restored database.
+
+evidence.py:
+- objects: list of [kind, identifier, owner, sorted ACL or null, extra]. Includes
+  schemas, relations, columns, routines, types, large-object metadata,
+  constraints, indexes, views, defaults, triggers, policies, default ACLs and
+  foreign servers/wrappers. Sort order is kind/name with C collation. Extra may
+  hold definitions or flags and must never be logged as arbitrary text.
+- samples: first 12 eligible ordinary local tables by C schema/table order,
+  excluding cron, system schemas and extension-member relations. Up to 16 rows
+  per table selected using the primary key, or JSON text in C order without a
+  primary key. Result is [table identifier, sampled-row count, SHA256 digest].
+  Hash input is row JSON text aggregated in C order. Count is NOT full table count.
+- cron: when pg_cron is present, cron.job count and digest of complete row JSON
+  ordered by jobid. Job commands/credentials are never diagnostic output.
+- Extension evidence is a sorted list of name/version/schema.
+- Role evidence excludes password/config fields. The separate reconciliation
+  digest includes sensitive global changes only in memory. It is not a restored
+  role-password equivalence test.
+
+recovery.py:
+- Verifies archive identity and manifest, then creates disposable network-disabled
+  targets with strict pg_restore --exit-on-error and scheduler guards.
+- Restores roles/tablespaces, then each connectable database, then queries its
+  extensions followed by evidence.database(). Baseline line 331 compares the
+  entire evidence dictionary with Python !=. Dictionary key order is immaterial;
+  list order, ACL array order, null versus empty, values and digests matter.
+- Recovery query transactions set search_path only. Target startup sets UTC and
+  ISO/YMD but restored database/role settings can override connection defaults.
+- Roles, tablespaces and this database's extension check were reached and passed
+  before line 331. Later databases, subscription/cron postchecks and final
+  database identity/ACL comparisons may not have been reached.
+- The verifier stops at the first mismatch. This incident is an evidence
+  comparison failure, not the baseline's 'pg_restore failed' exception.
+
+Evidence is bounded, not full database equivalence: unsampled rows/tables,
+sequence values, large-object contents and many definition details are not
+independently covered by these comparisons. This proposal adds no coverage
+exclusions and makes no broader recovery-success claim.
+
+3. CONFIRMED FINDINGS VERSUS HYPOTHESES
+
+Confirmed by code and/or synthetic execution:
+- The original failure message loses instance/database/category context.
+- Exact equality rejects changes and ordering-only differences.
+- Shared per-database evidence/dump snapshots reduce ordinary concurrent DML as
+  an explanation for a mismatch; source updates after capture are not directly
+  compared to recovery.
+- Object/ACL ordering already has explicit C sorts, and samples have bounded,
+  ordered selection. Unordered JSON dictionary keys alone do not cause failure.
+- Capture/recovery timezone normalization differs; the synthetic timestamp case
+  produces a sample-digest-only mismatch without changing stored data.
+- Definitions can contain SQL literals; sample and cron digests are evidence
+  values. Raw recursive diffs would create an unnecessary disclosure risk.
+
+Still hypotheses for this incident, with discriminating evidence needed:
+- Session rendering: sample-only mismatch plus a timezone override affecting
+  sampled timestamptz values would support the reproduced mechanism. Capture
+  also normalizes datestyle locally; no datestyle-induced mismatch was proven.
+  Other session-sensitive type output, extension serializers and server/minor
+  version behavior remain candidates.
+- Ordering: explicit C ordering makes a general object-order explanation weak.
+  Duplicate logical identities or differently ordered nested evidence could
+  still fail. PK selection uses the key's collation; differing provider/library
+  behavior could select a different 16-row prefix. The final C digest sort does
+  not undo a different selected subset. No such production difference was seen.
+- Concurrent source changes: ordinary MVCC-visible rows use the same snapshot.
+  Concurrent local DDL/catalog behavior, non-MVCC/external behavior or changes
+  outside global reconciliation coverage require separate reproduction; do not
+  treat any concurrent write as an explanation by itself.
+- Extension metadata: OBJECTS includes extension-owned objects even though
+  SAMPLE_SQL excludes extension relations. PostgreSQL normally recreates member
+  objects from extension scripts rather than dumping individual definitions.
+  Equal name/version/schema does not by itself prove identical extension files,
+  upgrade history, member ownership, signatures, generated types or ACL state.
+- Actual restoration discrepancies: missing/extra objects, changed owners/ACLs,
+  differing flags/definitions or sampled data remain possible. A successful
+  pg_restore exit and matching archive checksum do not eliminate them. The
+  generic error alone does not distinguish them from representation differences.
+
+Historical limits (repository documentation, not new production observations):
+- RUNBOOK.md explicitly calls for investigation of strict farma_db/mozzart_db
+  exceptions and forbids waiving errors to claim acceptance.
+- docs/postgres-migration/71-postgres-isolated-restore-test.md records November
+  PostGIS SQL 3.4.3/library 3.6.2 differences, loose conflicting functions,
+  removed function ACL targets and generated geometry array/shell type naming.
+  Later historical tests passed only with documented TOC exclusions.
+- Those exclusions are NOT part of this proposal or verifier. Historical
+  duplicate-function/missing-function restore failures would normally stop at
+  pg_restore, before line 331. An extension-version mismatch would normally stop
+  at the preceding extension comparison. Historical records therefore motivate
+  investigation, but do not identify this incident's cause or failed database.
+
+Reference semantics:
+https://www.postgresql.org/docs/16/app-pgdump.html
+https://www.postgresql.org/docs/16/extend-extensions.html
+https://www.postgresql.org/docs/16/collation.html
+
+4. PROPOSED TARGETED DIAGNOSTICS
+
+Files changed only in the isolated worktree:
+- recovery.py: retain exact != gate; attach structured instance, database and
+  category context to comparisons, including the later scheduler recheck.
+- evidence_diff.py: value-free database/extension difference summaries.
+- tests/test_evidence_diff.py: synthetic mismatch/privacy/fail-closed regressions.
+- tests/synthetic_evidence_session.py: disposable PostgreSQL reproduction above.
+
+Database evidence summaries identify objects/samples/cron; object changes have
+missing, unexpected and changed identity counts, expected/actual row counts,
+positions differing and duplicate-identity counts. Changes identify owner, ACL,
+definition-or-flags, sampled count or digest, or cron count/digest. Extension
+changes distinguish version/schema. Ordering-only evidence remains a failure.
+Object identifiers use stable SHA256-derived identifier tokens and a fixed
+object-kind label, avoiding raw names/signatures that can carry sensitive text.
+No object definitions, SQL, rows, ACL entries, digest values, credentials or
+password hashes are emitted. Database/instance names are bounded and JSON
+escaped; unusually long names use tokens. Limit 20 object details per category
+while retaining total counts and omitted-detail counts. Other cluster-level
+comparisons report one changed aggregate with context, not per-role details.
+Tokens correlate identifiers within future restricted diagnostics; they are not
+hashes of data or role passwords and cannot reconstruct names without a known
+candidate. No unapproved public posting of database context is proposed.
+
+Diagnostics execute only after inequality. A diagnostic exception yields a
+value-free 'diagnostic_unavailable' and still raises RecoveryError. No evidence
+query, sorting/canonicalization used for acceptance, sample limit, archive,
+restore flag, scheduler guard or comparison exclusion changed. Multiset analysis
+is explanatory only. No session-normalization fix was applied: production cause
+must first be distinguished; matching query-local settings is a candidate future
+correction if this mechanism is relevant, preserving exact evidence comparison.
+
+5. VALIDATION AND REMAINING REGRESSION PLAN
+
+Executed:
+- Existing 69 unit tests passed before new tests were added.
+- Final suite: 82 tests in 13.528s, OK (13 new diagnostic tests).
+- python3 -m compileall -q data-backup: exit 0.
+- git diff --check: exit 0.
+- Disposable synthetic_evidence_session.py on the exact baseline PostGIS image:
+  PASS synthetic timezone override: identical stored rows and objects, different
+  sample digest; strict verifier rejected
+  PASS synthetic capture-normalized session: repeated evidence equal; no
+  production data or backup accessed
+  PASS disposable synthetic target removed
+
+New tests cover equality with no mutation, missing/extra/changed extension member
+metadata fixtures, owner/ACL/definition differences, object and extension order,
+ACL order, sample and cron changes, duplicate identities, missing/unknown keys,
+malformed shapes, output bounds/counts, escaping, sentinel secret suppression,
+diagnostic exception fallback and actual restore_cluster call-site context via
+a mocked target. Structural fixtures reproduce mismatch categories; they do not
+prove PostgreSQL generated those differences in production.
+
+Not executed: the full synthetic encrypted Borg/PostgreSQL recovery matrix,
+GitHub CI, and all production-data operations. Existing synthetic_recovery.py
+covers 16/18/19, nine databases, owners/grants, policy/RLS, spatial/vector data,
+pg_cron isolation, tablespaces, artifact mismatch/capacity and cleanup. It does
+not deliberately configure a non-UTC database/role timezone or reproduce the
+historical PostGIS upgrade states. Before release, run that matrix and extend it
+with database/role GUC overrides across 16/18/19, a synthetic exported-snapshot
+concurrent-DML case, collation-sensitive PK prefixes and synthetic extension
+install/upgrade/ACL/owner differences. Assert diagnosis AND continued failure for
+all mismatches; no exclusions or normalization of compared evidence.
+
+6. ADDITIONAL ISOLATED PRODUCTION-DATA DIAGNOSTIC RUN
+
+Needed to attribute this incident unless a separately authorized review of
+already-retained, sanitized evidence supplies equivalent category-level facts.
+Synthetic reproduction alone cannot identify its instance/database or mismatch.
+A repeat of the pinned failed archive with the diagnostic-only revision should
+first report the failing category. If it reports samples, separately compare
+capture-normalized versus baseline query contexts on the disposable target in
+memory. Do not query live source contents. Even a matching normalized digest
+supports only the captured sample mechanism, not complete database equivalence.
+If another category fails, preserve the fail-closed result and design the next
+restricted probe from that result. Do not automatically retry with exclusions.
+
+Exact authorization required (NOT requested for execution in this investigation):
+
+  DATA-BACKUP-02 ISOLATED DIAGNOSTIC RUN approve
+  Approve ONE manual diagnostic run of the reviewed diagnostic revision
+  <commit or independently reviewed diff SHA256>, on <named host>, against
+  exactly <archive name>, <full archive ID>, <repository ID>, and
+  <manifest SHA256> from the failed run's verified receipt.
+  Authorize reading the named receipt, image mapping, archive inventory/evidence
+  and dump payloads, and custodian-provided decryption access without disclosure.
+  Authorize locked, identity-checked extraction only and restoration exclusively
+  into new network-disabled, socket-only disposable targets with approved local
+  immutable image IDs <mapping>, private scratch <absolute path>, reserve
+  <bytes>, and resource/runtime limits <values>. Use reviewed baseline scheduler
+  guards, no application connections, host PGDATA mounts or external credentials
+  in targets. No live source database queries or production changes.
+  Authorize computing value-free differences and, if samples differ, evaluating
+  the same evidence with query-local UTC/ISO normalization solely on the isolated
+  target. Record only instance/database context, approved identifier tokens,
+  difference types/counts and boolean comparison outcomes; no SQL output, rows,
+  credentials, password hashes, sample digests or cron job commands.
+  Authorize teardown only of this run's owned disposable containers/storage and
+  retention of its sanitized diagnostic report at <approved path>.
+  No archive modification, new backup, prune, retention, timer action, installed
+  code change, source-container restart, push, merge, deployment or cutover.
+  STOP after this one run and report, including on mismatch or isolation failure.
+
+All placeholders must be bound and independently reviewed before execution.
+No earlier issue authorization substitutes for this scope. No such run occurred.
+
+7. COMMAND AUDIT AND WORKSPACE STATE
+
+Read-only review commands included pwd, git status --short, git rev-parse HEAD,
+rg --files restricted away from backups/postgres, cat AGENTS.md, git cat-file -t
+<baseline>, git worktree list, git branch --list fix/data-backup-restore-evidence,
+git ls-tree --name-only <baseline> data-backup; cat/sed/rg of the named baseline
+source/test/runbook/workflow files and historical restore document; git diff of
+recovery.py; command -v docker/psql/borg. Connected GitHub fetch_issue and
+fetch_issue_comments read issue #2; public documentation was read via web tools.
+No backup directory traversal or environment/secret dump was performed.
+
+Mutation limited to git worktree add -b fix/data-backup-restore-evidence
+/tmp/data-backup-restore-evidence f8049ecd0dd045872ba4edff8856201902a863ba and
+proposed files in that worktree, plus disposable synthetic fixtures. Initial
+worktree creation required sandbox escalation for Git metadata; approved retry
+succeeded. Original checkout HEAD was bc191c4 with existing Compose modifications
+and untracked data-backup/. Those files were not edited by this investigation.
+
+Validation commands:
+python3 -m unittest discover -s data-backup/tests -v
+  First log: /tmp/data-backup-02-baseline-tests.log — Ran 69 tests; OK.
+python3 -m unittest discover -s data-backup/tests -p test_evidence_diff.py -v
+  Intermediate diagnostic suite: Ran 12 tests; OK.
+python3 -m unittest discover -s data-backup/tests -v
+  Final log: /tmp/data-backup-02-tests.log — Ran 82 tests; OK.
+docker image inspect --format '{{.Id}}' <baseline PostGIS image SHA256>
+  Initial socket permission denial; approved escalated retry returned exact ID:
+  sha256:33e372cc42ccaa91156d5072e48836abb2e532063dfdc79aa30e17df333a3bf0
+python3 data-backup/tests/synthetic_evidence_session.py
+  Approved escalated Docker access; three PASS lines recorded above.
+python3 -m compileall -q data-backup
+git diff --check
+
+No production restore, archive change, production code change, retention,
+timer activation, push, commit, merge or deployment. Work stops with this report.

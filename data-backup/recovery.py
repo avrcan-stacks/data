@@ -20,6 +20,8 @@ import backup
 import capacity
 import capture
 import evidence
+import evidence_diff
+import evidence_compare
 import offsite
 from retention_plan import valid_daily
 
@@ -274,12 +276,47 @@ def isolated(image, bootstrap, storage=None, reserve=0):
                 print(detail, file=sys.stderr)
 
 
-def compare(expected, actual, label):
+def compare(expected, actual, label, *, instance=None, database=None, category=None):
     if expected != actual:
-        raise RecoveryError(f'restored {label} differs from captured evidence')
+        # Preserve the exact comparison. Diagnostics cannot authorize a pass.
+        detail = {'instance': evidence_diff.context_name(instance),
+                  'database': evidence_diff.context_name(database), 'category': category}
+        try:
+            if category == 'database_evidence':
+                detail['differences'] = evidence_diff.database(expected, actual)
+            elif category == 'extensions':
+                detail['differences'] = [evidence_diff.rows(expected, actual, category)]
+            else:
+                detail['differences'] = [{'type': 'changed', 'count': 1}]
+        except Exception:
+            # Never include exception text: it may contain an evidence value.
+            detail['differences'] = [{'type': 'diagnostic_unavailable', 'count': 1}]
+        raise RecoveryError(f'restored {label} differs from captured evidence; '
+                            + json.dumps(detail, sort_keys=True, ensure_ascii=True))
 
 
-def restore_cluster(path, metadata, major, image, storage, reserve):
+def compare_database_evidence(target, instance, major, db, actual, label, on_mismatch=None):
+    def query(statement):
+        prefix = ("BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
+                  "SET LOCAL standard_conforming_strings=on; ")
+        return json.loads(target.query(db['name'], prefix + statement))
+
+    if evidence_compare.database_equal(db['evidence'], actual, major, query):
+        return
+    try:
+        compare(db['evidence'], actual, label, instance=instance,
+                database=db['name'], category='database_evidence')
+    except RecoveryError:
+        if on_mismatch is not None:
+            try:
+                on_mismatch(target, instance, major, db, actual)
+            except Exception:
+                # Preserve the original strict error, never callback exception values.
+                pass
+        raise
+
+
+def restore_cluster(path, metadata, major, image, storage, reserve, *, on_mismatch=None):
     databases = [d for d in metadata['databases'] if d['allow_connections']]
     names = {d['name'] for d in databases}
     if len(names) != len(databases) or names != metadata['database_metadata'].keys():
@@ -309,13 +346,13 @@ def restore_cluster(path, metadata, major, image, storage, reserve):
         target.load(roles_sql.replace(declaration, b'\n', 1))
         expected_roles = evidence.sorted_roles(metadata['roles'])
         roles = json.loads(target.query(maintenance, evidence.ROLES))
-        compare(expected_roles, evidence.sorted_roles(roles), 'roles and memberships')
+        compare(expected_roles, evidence.sorted_roles(roles), 'roles and memberships', instance=path.name, category='roles')
         space_sql, mapping = tablespace_sql((path / 'tablespaces.sql').read_text(), metadata['tablespace_metadata'])
         for location in mapping.values():
             target.execute('mkdir', '-m', '700', location)
         target.load(space_sql.encode())
         spaces = {name: {**info, 'path': mapping[name]} for name, info in metadata['tablespace_metadata'].items()}
-        compare(spaces, json.loads(target.query(maintenance, evidence.TABLESPACES)), 'tablespaces')
+        compare(spaces, json.loads(target.query(maintenance, evidence.TABLESPACES)), 'tablespaces', instance=path.name, category='tablespaces')
         target.query(maintenance, 'ALTER DATABASE template1 IS_TEMPLATE false')
         for db in databases:
             if db['name'] in cron_names and db['name'] != cron_db:
@@ -327,8 +364,9 @@ def restore_cluster(path, metadata, major, image, storage, reserve):
             def query(statement):
                 prefix = "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
                 return json.loads(target.query(dbname, prefix + statement))
-            compare(db['extensions'], query(capture.EXTENSIONS), 'extensions')
-            compare(db['evidence'], evidence.database(query, db['extensions']), 'schema, object ACLs and data')
+            compare(db['extensions'], query(capture.EXTENSIONS), 'extensions', instance=path.name, database=dbname, category='extensions')
+            compare_database_evidence(target, path.name, major, db, evidence.database(query, db['extensions']),
+                                      'schema, object ACLs and data', on_mismatch)
         if target.query(maintenance, 'SELECT NOT EXISTS (SELECT FROM pg_subscription WHERE subenabled)').strip() != b't':
             raise RecoveryError('a restored subscription is enabled')
         if cron_names:
@@ -339,14 +377,14 @@ def restore_cluster(path, metadata, major, image, storage, reserve):
                     def query(statement):
                         prefix = "BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
                         return json.loads(target.query(db['name'], prefix + statement))
-                    compare(db['evidence'], evidence.database(query, db['extensions']),
-                            'cron jobs and data after scheduler check')
+                    compare_database_evidence(target, path.name, major, db, evidence.database(query, db['extensions']),
+                                              'cron jobs and data after scheduler check', on_mismatch)
                     active = target.query(db['name'], "SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cron%'")
                     if active.strip() != b'0':
                         raise RecoveryError('unexpected pg_cron worker')
         actual = json.loads(target.query(maintenance, evidence.DATABASES))
         actual.pop(maintenance)
-        compare(metadata['database_metadata'], actual, 'database identities, owners and ACLs')
+        compare(metadata['database_metadata'], actual, 'database identities, owners and ACLs', instance=path.name, category='database_metadata')
     return len(databases)
 
 
@@ -354,7 +392,7 @@ def restore_estimate(metadata):
     return 2 * sum(db['size'] for db in metadata['databases'] if db['allow_connections']) + capacity.GIB
 
 
-def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUSTERS, images=IMAGES, reserve=0):
+def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUSTERS, images=IMAGES, reserve=0, *, on_mismatch=None, expected_database_count=None):
     if offsite.repository_id(repository, env) != expected_id:
         raise RecoveryError('repository identity mismatch')
     archive = state['archive']
@@ -376,10 +414,16 @@ def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUST
         inventory = json.loads((root / 'inventory.json').read_text())
         if set(inventory) != {name for name, _ in clusters}:
             raise RecoveryError('archive does not contain every configured cluster')
+        if expected_database_count is not None:
+            found_count = sum(db['allow_connections'] for cluster in inventory.values()
+                              for db in cluster['databases'])
+            if found_count != expected_database_count:
+                raise RecoveryError('diagnostic database count differs from authorization')
         count = 0
         for name, major in clusters:
             with managed_storage(scratch) as pgdata:
-                count += restore_cluster(root / name, inventory[name], major, images[name], pgdata, reserve)
+                options = {} if on_mismatch is None else {'on_mismatch': on_mismatch}
+                count += restore_cluster(root / name, inventory[name], major, images[name], pgdata, reserve, **options)
     return {'archive': archive, 'archive_id': extracted['id'], 'database_count': count}
 
 
