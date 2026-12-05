@@ -62,8 +62,12 @@ ERRORS = (
     (re.compile(r'^function .+ already exists with same argument types'), 'duplicate_function'),
     (re.compile(r'^function .+ does not exist'), 'undefined_function'),
     (re.compile(r'^extension .+ (?:is not available|has no installation script)'), 'extension_unavailable'),
+    (re.compile(r'^extension .+ has no update path'), 'extension_upgrade_path_unavailable'),
+    (re.compile(r'^.+ is not a member of extension '), 'extension_membership_conflict'),
+    (re.compile(r'^cannot drop .+ because other objects depend on it'), 'dependent_objects'),
+    (re.compile(r'^cannot change (?:return type|name of input parameter)'), 'incompatible_function_signature'),
     (re.compile(r'^could not access file '), 'library_unavailable'),
-    (re.compile(r'^.*collation.*(?:not exist|mismatch|invalid|not supported)', re.I), 'collation_error'),
+    (re.compile(r'^.*collation.*(?:not exist|not match|mismatch|invalid|not supported)', re.I), 'collation_error'),
     (re.compile(r'^duplicate key value violates unique constraint'), 'unique_violation'),
     (re.compile(r'^.*violates (?:foreign key|check|not-null) constraint'), 'constraint_violation'),
     (re.compile(r'^role .+ does not exist'), 'undefined_role'),
@@ -87,10 +91,15 @@ def historical_object(text):
     if not match:
         match = re.match(r'^function "([a-z_]+)" ', text)
         return match[1] if match and match[1] in OBJECT_NAMES else None
-    arguments = ','.join(arg.strip().replace('timestamp without time zone', 'timestamp')
+    arguments = ','.join(arg.strip().removeprefix('public.').removeprefix('pg_catalog.')
+                         .replace('timestamp without time zone', 'timestamp')
                          for arg in match[2].split(','))
     candidate = f'{match[1]}({arguments})'
     return candidate if candidate in OBJECTS else None
+
+
+def postgres_error(reason):
+    return next((label for pattern, label in ERRORS if pattern.match(reason)), 'other_postgresql_error')
 
 
 def stderr_summary(stream):
@@ -117,8 +126,7 @@ def stderr_summary(stream):
                           reason)
         if marker:
             reason = marker[1]
-            detail['classification'] = next((label for pattern, label in ERRORS if pattern.match(reason)),
-                                            'other_postgresql_error')
+            detail['classification'] = postgres_error(reason)
         elif reason.startswith(('connection to server', 'could not connect to database')):
             detail['classification'] = 'database_connection_error'
         elif reason.startswith(('unsupported version', 'did not find magic string', 'input file is too short')):

@@ -9,7 +9,7 @@ import capture
 import evidence
 import recovery
 from postgis_diagnostic import (CONFLICTING, MISMATCHED, OBJECT_NAMES, OBJECTS, OBSOLETE,
-                                POSTGIS, db_token, historical_object, query_json, safe_version)
+                                POSTGIS, db_token, historical_object, postgres_error, query_json, safe_version)
 from postgis_diagnostic_prepare import CLUSTERS
 
 OLD_VERSION = '3.4.3'
@@ -20,8 +20,8 @@ ROUTINE_NAMES = ','.join(map(recovery.literal, sorted(OBJECT_NAMES)))
 VERSION_PATHS = f"""
 SELECT coalesce(jsonb_object_agg(a.name, jsonb_build_object(
  'default',a.default_version, 'installed',a.installed_version,
- 'can_install_3_4_3', EXISTS (SELECT FROM pg_available_extension_versions v
-                             WHERE v.name=a.name AND v.version='{OLD_VERSION}'),
+ 'available', (SELECT coalesce(jsonb_agg(v.version ORDER BY v.version), '[]')
+               FROM pg_available_extension_versions v WHERE v.name=a.name),
  'path', (SELECT path FROM pg_extension_update_paths(a.name)
           WHERE source='{OLD_VERSION}' AND target='{NEW_VERSION}')
 )), '{{}}')::text
@@ -47,7 +47,7 @@ WHERE n.nspname='public' AND p.proname IN ({ROUTINE_NAMES})
 
 SPATIAL_COLUMNS = """
 WITH spatial AS (
- SELECT n.nspname, c.relname, a.attname, t.typname, format_type(t.oid,a.atttypmod) AS type
+ SELECT n.nspname, c.relname, c.relkind, a.attname, t.typname, format_type(t.oid,a.atttypmod) AS type
  FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
  JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_type t ON t.oid=a.atttypid
  JOIN pg_depend d ON d.classid='pg_type'::regclass AND d.objid=t.oid AND d.deptype='e'
@@ -69,6 +69,21 @@ JOIN pg_class c ON c.oid=u.oid JOIN pg_namespace n ON n.oid=c.relnamespace
 WHERE e.extname IN ({EXTENSION_NAMES})
 """
 
+EXTENSION_DEPENDENTS = f"""
+SELECT coalesce(jsonb_object_agg(name, n), '{{}}')::text
+FROM (
+ SELECT e.extname AS name, count(DISTINCT (d.classid,d.objid,d.objsubid)) AS n
+ FROM pg_extension e JOIN pg_depend member ON member.refobjid=e.oid
+  AND member.refclassid='pg_extension'::regclass AND member.deptype='e'
+ JOIN pg_depend d ON d.refclassid=member.classid AND d.refobjid=member.objid AND d.deptype='n'
+ WHERE e.extname IN ({EXTENSION_NAMES})
+ AND NOT EXISTS (SELECT FROM pg_depend own WHERE own.classid=d.classid AND own.objid=d.objid
+                 AND own.refclassid='pg_extension'::regclass AND own.deptype='e')
+ GROUP BY e.extname
+) refs
+"""
+
+
 COLLATIONS = """
 SELECT coalesce(jsonb_agg(jsonb_build_array(datname, datcollversion, actual)
  ORDER BY datname), '[]')::text
@@ -81,7 +96,7 @@ WHERE datcollversion IS DISTINCT FROM actual
 def function_summary(query):
     details = {}
     for name, args, member, has_acl, dependents in query(FUNCTIONS):
-        identity = historical_object(f'{name}({args.replace("public.", "")})')
+        identity = historical_object(f'{name}({args})')
         if identity in OBJECTS:
             details[identity] = {'owner_extension': member if member in POSTGIS else
                                  'standalone' if member is None else 'other',
@@ -97,8 +112,9 @@ def version_paths(query):
             continue
         row = records[name]
         path = row['path']
+        available = [release for release in row['available'] if safe_version(release)]
         result[name] = {'default': safe_version(row['default']), 'installed': safe_version(row['installed']),
-                        'can_install_3_4_3': row['can_install_3_4_3'],
+                        'available': available, 'can_install_3_4_3': OLD_VERSION in available,
                         'upgrade_path': path if path and all(safe_version(v) for v in path.split('--')) else
                         'available' if path else 'absent'}
     return result
@@ -111,6 +127,9 @@ def spatial_summary(query):
         'geometry_columns': sum(col['typname'] == 'geometry' for col in columns),
         'geography_columns': sum(col['typname'] == 'geography' for col in columns),
         'configuration_tables': {name: sum(row[0] == name for row in config) for name in POSTGIS},
+        'direct_nonmember_dependents': {
+            name: count for name, count in query(EXTENSION_DEPENDENTS).items() if name in POSTGIS
+        },
     }
 
 
@@ -181,6 +200,8 @@ def spatial_signals(query):
     columns = query(SPATIAL_COLUMNS)
     data = {}
     for col in columns:
+        if col['relkind'] not in ('r', 'p', 'm'):
+            continue
         schema, table, column = (col[key] for key in ('nspname', 'relname', 'attname'))
         qualified = f'{recovery.identifier(schema)}.{recovery.identifier(table)}'
         identifier = recovery.identifier(column)
@@ -227,6 +248,32 @@ def privilege_delta(before, after):
     }
 
 
+def alter_extension(target, name, extension, state):
+    statement = (f'ALTER EXTENSION {recovery.identifier(extension)} '
+                 f'UPDATE TO {recovery.literal(NEW_VERSION)}')
+    command = ['docker', 'exec', target.name, 'psql', '-X', '-w', '-q', '-v', 'ON_ERROR_STOP=1',
+               '-U', target.bootstrap, '-d', capture.database_arg(name), '-c', statement]
+    with tempfile.TemporaryFile(dir=state) as errors:
+        result = capacity.run(command, [target.storage, state], reserve=target.reserve,
+                              stdout=subprocess.DEVNULL, stderr=errors)
+        if result.returncode == 0:
+            return None
+        detail = {'classification': 'unclassified_upgrade_error', 'exit_status': result.returncode}
+        errors.seek(0)
+        for _ in range(512):
+            line = errors.readline(8193)
+            if not line or len(line) > 8192:
+                break
+            if line.startswith(b'ERROR:'):
+                reason = line[6:].decode('utf-8', errors='replace').strip()
+                detail['classification'] = postgres_error(reason)
+                identity = historical_object(reason)
+                if identity:
+                    detail['object'] = identity
+                break
+        return detail
+
+
 def rehearse_upgrade(source, db, scratch, state, image, old_objects, old_spatial, old_evidence):
     name = db['name']
     stage = 'prepare_clone'
@@ -249,9 +296,9 @@ def rehearse_upgrade(source, db, scratch, state, image, old_objects, old_spatial
                 stage = 'alter_extension'
                 for extension in upgrades:
                     stage = f'alter_extension/{extension}'
-                    statement = (f'ALTER EXTENSION {recovery.identifier(extension)} '
-                                 f'UPDATE TO {recovery.literal(NEW_VERSION)}')
-                    clone.query(name, statement)
+                    failure = alter_extension(clone, name, extension, state)
+                    if failure:
+                        return {'status': 'FAIL', 'phase': stage, **failure}
                 stage = 'post_upgrade_validation'
                 updated = version_paths(query)
                 post = evidence.database(query, db['extensions'])
@@ -281,6 +328,11 @@ def inspect_matched(target, db, scratch, state, image):
     details = {'versions': version_paths(query), 'functions': function_summary(query), 'spatial': spatial_summary(query)}
     old_spatial = spatial_signals(query)
     old_evidence = evidence.database(query, db['extensions'])
+    details['spatial'].update({
+        'spatial_ref_sys_rows': old_spatial[3][0],
+        'configuration_rows': sum(value[0] for value in old_spatial[2].values()),
+        'physical_spatial_columns_checked': len(old_spatial[1]),
+    })
     details['upgrade'] = rehearse_upgrade(target, db, scratch, state, image,
                                           old_evidence['objects'], old_spatial, old_evidence)
     return details
