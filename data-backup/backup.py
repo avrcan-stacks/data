@@ -14,6 +14,7 @@ from contextlib import contextmanager
 import stat
 import capture
 import offsite
+import retention
 
 def notify(recipient, detail):
     if not recipient:
@@ -70,7 +71,7 @@ def utcnow():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
-def run_job(kind, lock, state, operation, recipient=None):
+def run_job(kind, lock, state, operation, recipient=None, after_success=None):
     os.umask(0o077)
     started = time.monotonic()
     prefix = 'last-' if kind == 'backup' else f'last-{kind}-'
@@ -81,6 +82,16 @@ def run_job(kind, lock, state, operation, recipient=None):
             result.update(at=utcnow(), duration_seconds=round(time.monotonic() - started, 3))
             result.setdefault('event', f'{kind}_verified')
             atomic_json(state / (prefix + 'success.json'), result)
+            if after_success is not None:
+                try:
+                    result.update(after_success(result))
+                except (OSError, RuntimeError) as exc:
+                    update = {'at': utcnow(), 'event': 'local_retention_failed', 'error': type(exc).__name__}
+                    result['local_retention'] = update
+                    try:
+                        atomic_json(state / 'last-local-retention-failure.json', update)
+                    except OSError:
+                        result['local_retention']['state_write_failed'] = True
         print(json.dumps(result, sort_keys=True))
         return 0
     except Exception as exc:
@@ -110,47 +121,31 @@ def main():
     p.add_argument('--lock-file', type=Path, required=True)
     p.add_argument('--recipient', default=os.environ.get('DATA_BACKUP_EMAIL', ''))
     args = p.parse_args()
-    os.umask(0o077)
-    start = time.monotonic()
-    env = dict(os.environ)
-    env.pop('BORG_PASSPHRASE', None)
-    env['BORG_PASSCOMMAND'] = 'cat /root/.config/borg-postgres/passphrase'
-    env['BORG_RSH'] = 'ssh -o BatchMode=yes'
-    try:
-        with args.lock_file.open('a') as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise RuntimeError('another backup operation holds the lock') from exc
-            stage = capture.capture(args.staging_root, 80 * 1024**3)
-            args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            atomic_json(args.state_dir / 'last-local-success.json', {
-                'at': dt.datetime.now(dt.timezone.utc).isoformat(), 'local_stage': str(stage)})
-            result = offsite.archive(stage, args.scratch, offsite.REPOSITORY, offsite.REPOSITORY_ID, env)
-            inventory = json.loads((stage / 'inventory.json').read_text())
-            result.update({'at': dt.datetime.now(dt.timezone.utc).isoformat(),
-                           'duration_seconds': round(time.monotonic() - start, 3),
-                           'database_count': sum(sum(1 for db in cluster['databases'] if db['allow_connections']) for cluster in inventory.values()),
-                           'local_stage': str(stage)})
-            atomic_json(stage / 'OFFSITE_COMPLETE', result)
-            atomic_json(args.state_dir / 'last-success.json', result)
-        print(json.dumps(result, sort_keys=True))
-        return 0
-    except (OSError, RuntimeError, ValueError, KeyError, capture.CaptureError, offsite.OffsiteError) as exc:
-        event = {'event': 'backup_failed', 'error': str(exc), 'duration_seconds': round(time.monotonic() - start, 3)}
-        event['at'] = dt.datetime.now(dt.timezone.utc).isoformat()
-        try:
-            event['notification_sent'] = notify(args.recipient, str(exc))
-        except (OSError, ValueError, RuntimeError) as notify_exc:
-            event['notification_sent'] = False
-            event['notification_error'] = str(notify_exc)
-        try:
-            args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            atomic_json(args.state_dir / 'last-failure.json', event)
-        except (OSError, RuntimeError) as state_exc:
-            event['state_error'] = str(state_exc)
-        print(json.dumps(event, sort_keys=True), file=sys.stderr)
-        return 1
+    def execute():
+        stage = capture.capture(args.staging_root, 80 * 1024**3)
+        atomic_json(args.state_dir / 'last-local-success.json', {'at': utcnow(), 'local_stage': str(stage)})
+        result = offsite.archive(stage, args.scratch, offsite.REPOSITORY,
+                                 offsite.REPOSITORY_ID, offsite.production_env())
+        inventory = json.loads((stage / 'inventory.json').read_text())
+        result.update(
+            database_count=sum(db['allow_connections'] for value in inventory.values() for db in value['databases']),
+            local_stage=str(stage))
+        receipts = args.state_dir / 'verified-archives'
+        private_directory(receipts)
+        atomic_json(receipts / (result['archive'] + '.json'), result)
+        return result
+
+    def complete(result):
+        stage = Path(result['local_stage'])
+        atomic_json(stage / 'OFFSITE_COMPLETE', result)
+        if os.environ.get('DATA_BACKUP_LOCAL_RETENTION') != 'enabled':
+            return {'local_retention': 'disabled'}
+        removed = retention.local(args.staging_root, stage)
+        atomic_json(args.state_dir / 'last-local-retention-success.json', {'at': utcnow(), 'removed': len(removed)})
+        return {'local_retention_removed': len(removed)}
+
+    return run_job('backup', args.lock_file, args.state_dir, execute, args.recipient, complete)
+
 
 if __name__ == '__main__':
     sys.exit(main())

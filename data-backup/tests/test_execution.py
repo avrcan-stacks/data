@@ -36,3 +36,23 @@ class ExecutionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BackupRetentionIntegrationTests(unittest.TestCase):
+    def test_failed_execution_cannot_trigger_cleanup(self):
+        import contextlib
+        import io
+        from unittest import mock
+        sys.path.insert(0, str(ROOT))
+        import backup
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            after = mock.Mock()
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = backup.run_job('backup', root / 'lock', root / 'state',
+                                      mock.Mock(side_effect=RuntimeError('offsite failed')),
+                                      recipient='', after_success=after)
+            self.assertEqual(code, 1)
+            after.assert_not_called()
+            self.assertFalse((root / 'state/last-success.json').exists())
+            self.assertTrue((root / 'state/last-failure.json').exists())

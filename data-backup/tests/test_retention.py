@@ -12,7 +12,7 @@ spec = importlib.util.spec_from_file_location('retention_plan', Path(__file__).r
 retention = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(retention)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import retention as retention_apply
+import guarded_prune
 
 
 class RetentionUnitTests(unittest.TestCase):
@@ -70,9 +70,26 @@ class RetentionIntegrationTests(unittest.TestCase):
             self.assertEqual(result['daily_archive_count'], 9)
             self.assertFalse(result['applied'])
             self.assertIn('Would prune', result['borg_plan'])
+            historical = {a['name']: a['id'] for a in before if a['name'].startswith('historic-')}
+            receipts = {a['name']: a['id'] for a in before if a['name'].startswith('data-daily-')}
+            from borg.archive import Archive
+            original_delete = Archive.delete
+            def interrupted(archive, stats):
+                original_delete(archive, stats)
+                raise InterruptedError('injected interruption before commit')
             with mock.patch.dict(os.environ, env, clear=True):
-                removed = retention_apply.prune_disposable(str(repo), info['repository']['id'])
-            self.assertGreater(removed, 0)
+                with self.assertRaisesRegex(guarded_prune.PruneError, 'protected archive'):
+                    guarded_prune.transaction(str(repo), info['repository']['id'], {**historical, 'missing': 'd' * 64}, receipts, True)
+                with self.assertRaisesRegex(guarded_prune.PruneError, 'repository identity'):
+                    guarded_prune.transaction(str(repo), '0' * 64, historical, receipts, True)
+                with mock.patch.object(Archive, 'delete', interrupted):
+                    with self.assertRaises(InterruptedError):
+                        guarded_prune.transaction(str(repo), info['repository']['id'], historical, receipts, True)
+            rolled_back = json.loads(borg('list', '--json', str(repo)))['archives']
+            self.assertEqual(before, rolled_back)
+            with mock.patch.dict(os.environ, env, clear=True):
+                result = guarded_prune.transaction(str(repo), info['repository']['id'], historical, receipts, True)
+            self.assertGreater(result['removed'], 0)
             final = json.loads(borg('list', '--json', str(repo)))['archives']
             historical_before = {a['name']: a['id'] for a in before if a['name'].startswith('historic-')}
             historical_after = {a['name']: a['id'] for a in final if a['name'].startswith('historic-')}
