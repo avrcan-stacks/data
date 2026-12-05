@@ -1,0 +1,9 @@
+ARG UBUNTU_IMAGE=ubuntu:22.04
+FROM ${UBUNTU_IMAGE}
+
+ARG BORG_PACKAGE
+ARG BORG_VERSION
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends "borgbackup=${BORG_PACKAGE}" \
+    && test "$(borg --version)" = "borg ${BORG_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*

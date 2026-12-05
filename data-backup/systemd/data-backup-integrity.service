@@ -1,0 +1,21 @@
+[Unit]
+Description=DATA-BACKUP-01 weekly Borg integrity verification
+After=network-online.target
+Wants=network-online.target
+
+StartLimitIntervalSec=6h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+Restart=on-failure
+RestartPreventExitStatus=1
+RestartSec=15min
+TimeoutStartSec=24h
+TimeoutStopSec=120s
+StandardOutput=journal
+StandardError=journal
+User=root
+UMask=0077
+EnvironmentFile=-/etc/data-backup.env
+ExecStart=/usr/bin/python3 /opt/stacks/data/data-backup/integrity.py --lock-file /run/lock/data-backup.lock

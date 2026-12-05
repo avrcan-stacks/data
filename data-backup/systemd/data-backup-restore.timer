@@ -1,0 +1,10 @@
+[Unit]
+Description=DATA-BACKUP-01 monthly recovery schedule
+
+[Timer]
+OnCalendar=*-*-01 07:00:00 UTC
+Persistent=true
+Unit=data-backup-restore.service
+
+[Install]
+WantedBy=timers.target

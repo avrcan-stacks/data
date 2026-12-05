@@ -1,0 +1,84 @@
+name: DATA-BACKUP-01 synthetic checks
+on:
+  push:
+    paths:
+      - 'data-backup/**'
+      - '.github/workflows/data-backup.yml'
+  pull_request:
+    paths:
+      - 'data-backup/**'
+      - '.github/workflows/data-backup.yml'
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Borg
+        run: sudo apt-get update && sudo apt-get install -y borgbackup=1.2.8-1 shellcheck
+      - name: Compile Python sources
+        run: python3 -m compileall -q data-backup
+      - name: Run synthetic tests
+        run: python3 -m unittest discover -s data-backup/tests -v
+      - name: Validate fixture shell runner
+        run: shellcheck data-backup/tests/systemd-ci.sh
+      - name: Validate systemd static configuration and disposable runtime
+        run: bash data-backup/tests/systemd-ci.sh
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Borg
+        run: sudo apt-get update && sudo apt-get install -y borgbackup=1.2.8-1
+      - name: Build version-compatible synthetic fixture images
+        run: |
+          docker build -f Dockerfile.postgres19 -t postgres-standard-local:19.0-bookworm-vector0.8.7-cron1.6.8 .
+          docker build -f Dockerfile.postgis -t postgis-local:16-bookworm-postgis3-cron-vchord1.1.1 .
+          docker build -f Dockerfile.immich-db18 -t immich-db-local:18.7-bookworm-vector0.8.2-vchord1.1.1 .
+      - name: Exercise capture and selected database recovery
+        run: python3 data-backup/tests/synthetic_postgres.py
+      - name: Exercise full encrypted recovery as the unprivileged runner
+        run: |
+          test "$(id -u)" -ne 0
+          test "$(id -u)" -ne 999
+          python3 data-backup/tests/synthetic_recovery.py
+  borg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '1.2.0'
+            package: '1.2.0-1ubuntu1.22.04.1'
+            ubuntu: 'ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb'
+          - version: '1.2.8'
+            package: '1.2.8-1'
+            ubuntu: 'ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Borg package from signed Ubuntu repositories
+        working-directory: data-backup/tests
+        env:
+          UBUNTU_IMAGE: ${{ matrix.ubuntu }}
+          BORG_PACKAGE: ${{ matrix.package }}
+          BORG_VERSION: ${{ matrix.version }}
+        run: |
+          docker build --build-arg UBUNTU_IMAGE --build-arg BORG_PACKAGE --build-arg BORG_VERSION \
+            -t "data-backup-test-borg:$BORG_VERSION" -f Dockerfile.borg .
+      - name: Verify the disposable encrypted Borg repository
+        env:
+          BORG_VERSION: ${{ matrix.version }}
+        run: |
+          # The runner's numeric UID has no passwd entry in the image. Borg
+          # records a user name in archive metadata, so give it one explicitly.
+          test "$(id -u)" -ne 0
+          docker run --rm --pull=never --network=none --cap-drop=ALL \
+            --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
+            --env USER=data-backup-ci --env LOGNAME=data-backup-ci --env HOME=/tmp \
+            --mount "type=bind,src=$PWD/data-backup,dst=/fixture,readonly,bind-recursive=disabled" \
+            "data-backup-test-borg:$BORG_VERSION" /usr/bin/python3 -B \
+            /fixture/tests/synthetic_borg.py --expected-version "$BORG_VERSION"
