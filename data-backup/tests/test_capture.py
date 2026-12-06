@@ -9,21 +9,33 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import capture
 import evidence
+import evidence_v2
+import postgis_ownership
 
 
 @contextmanager
-def snapshot(container, database):
+def snapshot(container, database, *, semantic=True):
     yield 'mock-snapshot', lambda statement: discovery(container, database, statement)
 
 
 def discovery(container, database, query):
+    major = dict(capture.CLUSTERS)[container]
+    if query.endswith(evidence_v2.DRIFT):
+        return 'synthetic schema witness'
+    if query == postgis_ownership.SCOPE:
+        return [[], [], 'synthetic member graph']
+    if query == evidence_v2.CATALOG:
+        return {'version': major * 10000, 'machine': 'synthetic on x86_64-linux',
+                'database': ['UTF8', 'c', 'C', 'C', None, None, None, None],
+                **{key: [] for key in ('types', 'relations', 'operators', 'functions', 'opclasses',
+                                       'opfamilies', 'collations', 'columns', 'enums', 'casts',
+                                       'subjects', 'dependencies', 'inheritance', 'namespaces', 'partitions')}}
     if query == capture.EXTENSIONS:
         return [{'name': 'plpgsql', 'version': '1.0', 'schema': 'pg_catalog'}]
-    if query in (evidence.OBJECTS, evidence.SAMPLE_SQL):
+    if query in (evidence.OBJECTS, evidence.OBJECTS_V2, evidence.SAMPLE_SQL):
         return []
     if query != capture.DISCOVERY:
         return {}
-    major = dict(capture.CLUSTERS)[container]
     return {'server_version_num': major * 10000, 'databases': [
         {'name': 'template0', 'allow_connections': False, 'is_template': True, 'size': 1},
         {'name': 'postgres', 'allow_connections': True, 'is_template': False, 'size': 1},

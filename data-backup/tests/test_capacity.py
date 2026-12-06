@@ -31,6 +31,19 @@ class CapacityTests(unittest.TestCase):
                 stop.assert_called_once()
                 self.assertIsNotNone(stop.call_args.args[0].poll())
 
+    def test_large_private_input_survives_polling_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            payload = b'synthetic input' * 100000
+            outcome = capacity.run(
+                [sys.executable, '-c', 'import signal,sys,time; signal.alarm(4); time.sleep(.3); '
+                 'print(len(sys.stdin.buffer.read()))'],
+                [path], reserve=0, input_bytes=payload, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(outcome.returncode, 0)
+            self.assertEqual(int(outcome.stdout), len(payload))
+            self.assertEqual(list(path.iterdir()), [])
+
     def test_extraction_failure_removes_partial_output_without_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)

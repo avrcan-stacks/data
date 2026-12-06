@@ -113,7 +113,7 @@ def default_acl_equal(expected, actual, query):
         return False
 
 
-def database_equal(expected, actual, major, query):
+def database_equal(expected, actual, major, query, *, proven_definitions=None):
     """Compare without mutation. Unknown categories, order, and flags stay exact."""
     if expected == actual:
         return True
@@ -138,12 +138,66 @@ def database_equal(expected, actual, major, query):
             return False
         if left == right:
             continue
-        if left[4] != right[4] and not (
-                left[0] == 'constraint' and checks_equal(left[4], right[4], major)):
-            return False
+        if left[4] != right[4]:
+            if proven_definitions is not None:
+                if tuple(left[:2]) not in proven_definitions:
+                    return False
+            elif left[0] != 'constraint' or not checks_equal(left[4], right[4], major):
+                return False
         if left[3] != right[3] and not default_acl_equal(left, right, query):
             return False
     return True
+
+
+def historical_semantics_missing(expected, actual, major, query):
+    """Classify a legacy definition-only mismatch without accepting it."""
+    if major not in (16, 18, 19) or 'objects' not in actual:
+        return False
+    unresolved = set()
+    for left, right in zip(expected['objects'], actual['objects']):
+        if left[:2] == right[:2] and left[4] != right[4] and left[0] in ('constraint', 'index', 'trigger'):
+            if left[0] == 'constraint' and checks_equal(left[4], right[4], major):
+                unresolved.add(tuple(left[:2]))
+                continue
+            if not potential_representation(left[0], left[4], right[4]):
+                return False
+            unresolved.add(tuple(left[:2]))
+    return bool(unresolved) and database_equal(expected, actual, major, query, proven_definitions=unresolved)
+
+
+def potential_representation(kind, first, second):
+    """Recognize only the diagnostic spelling families for failure reporting."""
+    from postgis_final_probe import parse_shape
+
+    def array_form(value):
+        if isinstance(value, dict):
+            cast = value.get('TypeCast')
+            if cast and 'A_ArrayExpr' in cast['arg']:
+                spec = cast['typeName']
+                if spec.get('arrayBounds') == [{'Integer': {'ival': -1}}] and not spec.get('typmods'):
+                    elements = cast['arg']['A_ArrayExpr'].get('elements', [])
+                    if elements and all('TypeCast' in item for item in elements):
+                        scalar = {k: v for k, v in spec.items() if k != 'arrayBounds'}
+                        return {'A_ArrayExpr': {'elements': [
+                            {'TypeCast': {'arg': item, 'typeName': scalar}} for item in elements]}}
+            return {k: array_form(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [array_form(v) for v in value]
+        return value
+
+    try:
+        if not all(isinstance(s, str) and len(s) <= MAX_DEFINITION for s in (first, second)):
+            return False
+        if kind == 'trigger':
+            return parse_shape(first, 'CreateTrigStmt') == parse_shape(second, 'CreateTrigStmt')
+        statement = 'IndexStmt'
+        if kind == 'constraint':
+            statement = 'AlterTableStmt'
+            first, second = ('ALTER TABLE legacy_evidence ADD CONSTRAINT legacy_check ' + s for s in (first, second))
+        return array_form(parse_shape(first, statement)) == array_form(parse_shape(second, statement))
+    except Exception:
+        # A parser exception can contain archived SQL.
+        return False
 
 
 def database_metadata_equal(name, expected, actual, query):

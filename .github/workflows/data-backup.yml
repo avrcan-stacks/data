@@ -66,6 +66,12 @@ jobs:
           python3 data-backup/tests/synthetic_recovery_postgis.py \
             --legacy-image "$(docker image inspect --format '{{.Id}}' data-backup-ci-postgis:3.4.3)" \
             --modern-image "$(docker image inspect --format '{{.Id}}' data-backup-ci-postgis:3.6.2)"
+      - name: Verify resolved V2 evidence and faithful ownership repair
+        run: |
+          legacy="$(docker image inspect --format '{{.Id}}' data-backup-ci-postgis:3.4.3)"
+          modern="$(docker image inspect --format '{{.Id}}' data-backup-ci-postgis:3.6.2)"
+          python3 data-backup/tests/synthetic_evidence_v2.py "$modern"
+          python3 data-backup/tests/synthetic_final_diagnostic.py --reserve-bytes=0 "$legacy" "$modern"
   borg:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

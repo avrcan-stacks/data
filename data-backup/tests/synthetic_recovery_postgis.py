@@ -17,7 +17,9 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import capture
+import evidence
 import offsite
+import postgis_ownership
 import recovery
 from recovery_images import IMAGE_ID, PROFILE_SQL, legacy_postgis_contract, verify_identity
 
@@ -151,7 +153,7 @@ def verify_image(image, version):
         print(provenance.decode().strip(), flush=True)
 
 
-def seed(name, databases, version):
+def seed(name, databases, version, *, extra_member_grant=False):
     sql(name, 'postgres', 'CREATE ROLE fixture_owner; CREATE ROLE fixture_reader; '
         'CREATE ROLE fixture_member; GRANT fixture_reader TO fixture_member;')
     for database in databases:
@@ -159,6 +161,19 @@ def seed(name, databases, version):
         sql(name, database, 'CREATE EXTENSION postgis')
         found = capture.sql(name, database, capture.EXTENSIONS)
         assert [ext['version'] for ext in found if ext['name'] == 'postgis'] == [version]
+    changed = 'modern' if version == '3.6.2' else 'legacy_acl'
+    assert changed in databases
+    sql(name, changed, """
+        ALTER TABLE public.spatial_ref_sys OWNER TO fixture_owner;
+        ALTER VIEW public.geometry_columns OWNER TO fixture_owner;
+        ALTER VIEW public.geography_columns OWNER TO fixture_owner;
+    """)
+    if extra_member_grant:
+        sql(name, changed, """
+            SET ROLE fixture_owner;
+            GRANT SELECT ON public.spatial_ref_sys, public.geometry_columns, public.geography_columns
+              TO fixture_reader;
+        """)
     if version == '3.6.2':
         sql(name, 'postgres', 'GRANT CONNECT, TEMPORARY ON DATABASE modern TO PUBLIC; '
             'ALTER DATABASE modern SET statement_timeout TO 5000')
@@ -234,7 +249,7 @@ def exercise(legacy_id, modern_id):
         expected_settings = capture.sql(modern, 'postgres', SETTINGS)
         assert len(expected_settings) == 1
         with mock.patch.object(capture, 'CLUSTERS', ((legacy, 16), (modern, 16))):
-            stage = capture.capture(root / 'captures', 0)
+            stage = capture.capture(root / 'captures', 0, evidence_version=1)
         inventory = mixed_stage(stage, legacy, modern)
         db_meta = inventory[modern]['database_metadata']['modern']
         assert db_meta[-1]
@@ -252,7 +267,22 @@ def exercise(legacy_id, modern_id):
         verify = recovery.verify_one_database
         seen = set()
         def verify_fixture(target, path, metadata, major, db, on_mismatch):
-            verify(target, path, metadata, major, db, on_mismatch)
+            if db['name'] in ('modern', 'legacy_acl'):
+                def query(statement):
+                    return recovery.read_catalog(target, db['name'], statement)
+
+                actual = {tuple(row[:2]): row for row in query(evidence.OBJECTS)}
+                changed = [(row, actual[tuple(row[:2])]) for row in db['evidence']['objects']
+                           if row[2] != actual[tuple(row[:2])][2]]
+                assert len(changed) == 34
+                grants = [(a, b) for a, b in changed if a[3] != b[3]]
+                assert len(grants) == 3
+                for a, b in grants:
+                    before, after = postgis_ownership.acl(query, b[3]), postgis_ownership.acl(query, a[3])
+                    assert len(before) == len(after) == 8
+                    assert sorted([a[2], *t[1:]] for t in before) == sorted(after)
+                    assert all(t[0] == b[2] for t in before)
+            repaired = verify(target, path, metadata, major, db, on_mismatch)
             if db['name'] == 'legacy_conflict':
                 assert recovery.read_catalog(target, db['name'], SIGNALS) == expected_spatial
                 seen.add('spatial_and_privilege_signals')
@@ -262,21 +292,26 @@ def exercise(legacy_id, modern_id):
                 """) is True
                 assert recovery.read_catalog(target, target.maintenance, SETTINGS) == expected_settings
                 seen.add('explicit_default_to_catalog_null')
+            return repaired
 
         def recover(archive, candidates):
             return recovery.recover(archive, root, str(repo), repo_id, env, ((modern, 16),),
                                     {modern: candidates}, record=record)
         with mock.patch.object(recovery, 'verify_one_database', side_effect=verify_fixture):
-            assert recover(state, [modern_id, legacy_id])['database_count'] == 5
-        assert result['result'] == result['extraction_cleanup'] == 'PASS'
+            legacy_receipt = {k: v for k, v in state.items() if k != 'evidence_version'}
+            assert recover(legacy_receipt, [modern_id, legacy_id])['database_count'] == 5
+        assert result['result'] == result['extraction_cleanup'] == 'PASS' and result['evidence_version'] == 1
         assert seen == {'spatial_and_privilege_signals', 'explicit_default_to_catalog_null'}
         by_dump = {db['name']: db['file'] for db in inventory[modern]['databases'] if db['allow_connections']}
         rows = {row['database_token']: row for row in result['databases']}
         assert all(rows[by_dump[db]]['image_id'] == legacy_id for db in LEGACY_DATABASES)
         assert rows[by_dump['modern']]['image_id'] == modern_id
+        assert {k for k, row in rows.items() if row.get('ownership_repair') == 'PASS'} == {
+            by_dump['modern'], by_dump['legacy_acl']}
         print('PASS five mixed-version databases, exact PostGIS defaults, routine memberships, grants and grant options, '
               'geometry, geography, spatial-reference, topology and tiger data, sequence state, '
               'database settings and catalog-proven database ACL', flush=True)
+        print('PASS V1 archived PostGIS repair of 68 owner entries and six ACL rows with 48 grantor tuples', flush=True)
 
         try:
             recover(state, [modern_id])

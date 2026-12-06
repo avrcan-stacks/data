@@ -214,11 +214,14 @@ def ownership(target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('images', nargs=2)
+    parser.add_argument('--reserve-bytes', type=int, default=capacity.DEFAULT_RESERVE)
     args = parser.parse_args()
+    if args.reserve_bytes < 0:
+        parser.error('reserve must be nonnegative')
     for position, image in enumerate(args.images):
         with tempfile.TemporaryDirectory(prefix='data-backup-final-synthetic-') as scratch:
             with recovery.managed_storage(Path(scratch), strict_cleanup=True) as storage:
-                with recovery.isolated(image, 'fixture_admin', storage, capacity.DEFAULT_RESERVE,
+                with recovery.isolated(image, 'fixture_admin', storage, args.reserve_bytes,
                                        strict_cleanup=True) as target:
                     target.start('postgres', [])
                     if position == 0:

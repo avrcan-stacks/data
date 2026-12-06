@@ -96,7 +96,7 @@ def archive(stage, scratch, repository, expected_id, env, now=None, reserve=None
     stage = stage.resolve(strict=True)
     if not (stage / 'CAPTURE_COMPLETE').is_file():
         raise OffsiteError('capture incomplete')
-    capture.verify(stage)
+    inventory, evidence_version = capture.read_inventory(stage, capture.verify(stage))
     if repository_id(repository, env) != expected_id:
         raise OffsiteError('repository identity mismatch')
     stage_bytes = sum(p.stat().st_size for p in stage.rglob('*') if p.is_file())
@@ -118,19 +118,20 @@ def archive(stage, scratch, repository, expected_id, env, now=None, reserve=None
         readback = bound('extract', target, expected_id, env, restored, reserve, created['id'])
         if not (restored / 'CAPTURE_COMPLETE').is_file():
             raise OffsiteError('readback missing capture marker')
-        capture.verify(restored)
+        _, readback_version = capture.read_inventory(restored, capture.verify(restored))
+        if readback_version != evidence_version:
+            raise OffsiteError('readback evidence format differs')
         for marker in ('SHA256SUMS.json', 'CAPTURE_COMPLETE'):
             if (stage / marker).read_bytes() != (restored / marker).read_bytes():
                 raise OffsiteError('readback metadata differs from source')
     if readback['id'] != created['id']:
         raise OffsiteError('locked readback receipt differs from created archive')
-    inventory = json.loads((stage / 'inventory.json').read_text())
     peak = max(2 * sum(db['size'] for db in cluster['databases'] if db['allow_connections'])
                + capacity.GIB for cluster in inventory.values())
     return {'restore_peak_bytes': peak, 'event': 'offsite_readback_verified', 'archive': name, 'repository_id': expected_id,
             'archive_id': readback['id'], 'manifest_sha256': capture.sha256(stage / 'SHA256SUMS.json'),
             'uncompressed_archive_bytes': readback['original_size'],
-            'remote_free_bytes_before_upload': remote_free}
+            'remote_free_bytes_before_upload': remote_free, 'evidence_version': evidence_version}
 
 
 def main():

@@ -22,7 +22,9 @@ import capture
 import evidence
 import evidence_diff
 import evidence_compare
+import evidence_v2
 import offsite
+import postgis_ownership
 import recovery_images
 from restore_errors import stderr_summary
 from retention_plan import valid_daily
@@ -129,6 +131,22 @@ class Cluster:
     def query(self, database, statement):
         return self.execute('psql', '-X', '-w', '-qAt', '-v', 'ON_ERROR_STOP=1', '-U',
                             self.bootstrap, '-d', capture.database_arg(database), '-c', statement)
+
+    def query_script(self, database, script):
+        return self.execute('psql', '-X', '-w', '-qAt', '-v', 'ON_ERROR_STOP=1', '-U',
+                            self.bootstrap, '-d', capture.database_arg(database), '-f', '-', stdin=script)
+
+    def require_managed_isolation(self):
+        if (self.storage is None or not self.storage.name.startswith('data-recovery-db-')
+                or not re.fullmatch(r'[a-f0-9]{64}', self.name)):
+            raise RecoveryError('owner repair requires a managed recovery target')
+        config, = json.loads(docker('inspect', self.name))
+        host = config['HostConfig']
+        binds = [(item['Source'], item['Destination']) for item in config['Mounts'] if item['Type'] == 'bind']
+        if (config['Id'] != self.name or host['NetworkMode'] != 'none' or host['PortBindings']
+                or host['Privileged'] or host['Binds'] or binds != [(str(self.storage), '/tmp')]
+                or set(config['NetworkSettings']['Networks']) - {'none'}):
+            raise RecoveryError('owner repair target isolation proof failed')
 
     def load(self, sql):
         self.execute('psql', '-X', '-w', '-q', '-v', 'ON_ERROR_STOP=1', '-U',
@@ -323,9 +341,10 @@ def compare(expected, actual, label, *, instance=None, database=None, category=N
                                 + json.dumps(detail, sort_keys=True, ensure_ascii=True), category)
 
 
-def read_catalog(target, database, statement):
-    prefix = ("BEGIN READ ONLY; SET LOCAL search_path=pg_catalog; "
-              "SET LOCAL standard_conforming_strings=on; ")
+def read_catalog(target, database, statement, *, semantic=False):
+    settings = (evidence_v2.SESSION if semantic else
+                'SET LOCAL search_path=pg_catalog; SET LOCAL standard_conforming_strings=on; ')
+    prefix = 'BEGIN READ ONLY; ' + settings
     return json.loads(target.query(database, prefix + statement))
 
 
@@ -341,11 +360,13 @@ def compare_database_metadata(target, cluster, expected, actual):
                 instance=cluster, category='database_metadata')
 
 
-def compare_database_evidence(target, instance, major, db, actual, label, on_mismatch=None):
+def compare_database_evidence(target, instance, major, db, actual, label, on_mismatch=None,
+                              *, proven_definitions=None):
     def query(statement):
         return read_catalog(target, db['name'], statement)
 
-    if evidence_compare.database_equal(db['evidence'], actual, major, query):
+    if evidence_compare.database_equal(db['evidence'], actual, major, query,
+                                       proven_definitions=proven_definitions):
         return
     try:
         compare(db['evidence'], actual, label, instance=instance,
@@ -357,6 +378,9 @@ def compare_database_evidence(target, instance, major, db, actual, label, on_mis
             except Exception:
                 # Preserve the original strict error, never callback exception values.
                 pass
+        if proven_definitions is None and evidence_compare.historical_semantics_missing(db['evidence'], actual, major, query):
+            raise ComparisonFailure('insufficient historical semantic evidence',
+                                    'insufficient_historical_semantic_evidence') from None
         raise
 
 
@@ -414,6 +438,8 @@ def verify_globals(target, cluster, metadata, mapping):
 
 def restore_cluster(path, metadata, major, image, storage, reserve, *, on_mismatch=None):
     databases = database_inventory(metadata)
+    if any('evidence_v2' in db for db in databases):
+        raise RecoveryError('semantic evidence requires per-database isolated verification')
     cron_names, preload = scheduler_settings(databases)
     bootstrap = metadata['roles']['bootstrap']
     capacity.require(reserve, (storage, restore_estimate(metadata)))
@@ -502,27 +528,61 @@ def select_image(row, db, candidates, profiles):
 
 def verify_one_database(target, path, metadata, major, db, on_mismatch):
     name = db['name']
+    captured = db.get('evidence_v2')
+    semantic = captured is not None
     def query(statement):
-        return read_catalog(target, name, statement)
+        return read_catalog(target, name, statement, semantic=semantic)
 
     compare(db['extensions'], query(capture.EXTENSIONS), 'extensions',
             instance=path.name, database=name, category='extensions')
-    compare_database_evidence(target, path.name, major, db, evidence.database(query, db['extensions']),
-                              'schema, object ACLs and data', on_mismatch)
+    try:
+        repaired = postgis_ownership.repair(
+            target, name, db['evidence']['objects'], metadata, db['extensions'], query,
+            objects_sql=evidence.OBJECTS_V2 if semantic else evidence.OBJECTS,
+            archived_members=captured['catalog']['postgis_members'] if semantic else None)
+    except RecoveryInterrupted:
+        raise
+    except (RecoveryError, postgis_ownership.RepairError):
+        raise ComparisonFailure('cannot reconcile archived PostGIS ownership and ACLs',
+                                'postgis_ownership_discrepancy') from None
+    proven = None
+    if semantic:
+        try:
+            restored = evidence_v2.collect(query)
+        except RecoveryInterrupted:
+            raise
+        except (ValueError, RecoveryError):
+            raise ComparisonFailure('restored catalog evidence unavailable',
+                                    'unsupported_semantic_evidence') from None
+        if restored['postgres'] != captured['postgres']:
+            raise ComparisonFailure('PostgreSQL semantic evidence version differs',
+                                    'unsupported_postgresql_evidence_version')
+        source, current = captured['catalog'], restored['catalog']
+        failure = evidence_v2.collation_failure(source, current)
+        if failure is not None:
+            raise ComparisonFailure('collation evidence differs', failure)
+        if not evidence_v2.equivalent_catalog(source, current):
+            raise ComparisonFailure('resolved catalog evidence differs', 'semantic_catalog_difference')
+        proven = {(kind, r['identity'][1] if kind == 'trigger' else r['identity'])
+                  for kind, group in (('constraint', 'constraints'), ('index', 'indexes'), ('trigger', 'triggers'))
+                  for r in source[group] if kind != 'trigger' or r['identity'][0] == 'named'}
+    compare_database_evidence(target, path.name, major, db, evidence.database(query, db['extensions'], semantic=semantic),
+                              'schema, object ACLs and data', on_mismatch, proven_definitions=proven)
     if target.query(target.maintenance, 'SELECT NOT EXISTS (SELECT FROM pg_subscription WHERE subenabled)').strip() != b't':
         raise ComparisonFailure('a restored subscription is enabled', 'scheduler')
     if any(ext['name'] == 'pg_cron' for ext in db['extensions']):
         time.sleep(2)
-        compare_database_evidence(target, path.name, major, db, evidence.database(query, db['extensions']),
-                                  'cron jobs and data after scheduler check', on_mismatch)
+        compare_database_evidence(target, path.name, major, db, evidence.database(query, db['extensions'], semantic=semantic),
+                                  'cron jobs and data after scheduler check', on_mismatch, proven_definitions=proven)
         if target.query(name, "SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'pg_cron%'").strip() != b'0':
             raise ComparisonFailure('unexpected pg_cron worker', 'scheduler')
-    actual = read_catalog(target, target.maintenance, evidence.DATABASES)
+    actual = read_catalog(target, target.maintenance, evidence.DATABASES_V2 if semantic else evidence.DATABASES)
     if set(actual) != {name, 'postgres', 'template1', target.maintenance}:
         raise ComparisonFailure('unexpected databases in recovery target', 'database_metadata')
     compare_database_metadata(target, path.name, {name: metadata['database_metadata'][name]}, {name: actual[name]})
     _, mapping = tablespace_sql((path / 'tablespaces.sql').read_text(), metadata['tablespace_metadata'])
     verify_globals(target, path.name, metadata, mapping)
+    return repaired
 
 
 def attempt_database(path, metadata, major, db, row, expected, scratch, reserve, on_mismatch):
@@ -553,7 +613,8 @@ def attempt_database(path, metadata, major, db, row, expected, scratch, reserve,
                                    diagnostic=detail)
                         return
                 row.update(pg_restore='PASS', exit_status=0, phase='evidence')
-                verify_one_database(target, path, metadata, major, db, on_mismatch)
+                if verify_one_database(target, path, metadata, major, db, on_mismatch):
+                    row['ownership_repair'] = 'PASS'
                 row.update(evidence='PASS', result='PASS', phase='complete')
     except CleanupError:
         row.update(result='FAIL', cleanup='FAIL')
@@ -620,12 +681,15 @@ def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUST
             extracted = offsite.bound('extract', location, expected_id, env, root, reserve, state['archive_id'])
             if extracted['id'] != state['archive_id']:
                 raise RecoveryError('verified archive ID changed')
-            capture.verify(root)
+            checksums = capture.verify(root)
             if not (root / 'CAPTURE_COMPLETE').is_file():
                 raise RecoveryError('archive has no capture completion marker')
             if hashlib.sha256((root / 'SHA256SUMS.json').read_bytes()).hexdigest() != state['manifest_sha256']:
                 raise RecoveryError('archive manifest differs from verified backup')
-            inventory = json.loads((root / 'inventory.json').read_text())
+            inventory, evidence_version = capture.read_inventory(root, checksums)
+            if ('evidence_version' in state and
+                    (type(state['evidence_version']) is not int or state['evidence_version'] != evidence_version)):
+                raise RecoveryError('archive evidence version differs from verified backup')
             if set(inventory) != {name for name, _ in clusters} or len(inventory) != len(clusters):
                 raise RecoveryError('archive does not contain every configured cluster')
             databases = []
@@ -642,6 +706,7 @@ def recover(state, scratch, repository, expected_id, env, clusters=capture.CLUST
                     or (expected_database_count is not None and count != expected_database_count)):
                 raise RecoveryError('database count differs from verified inventory')
             report = {'archive': archive, 'archive_id': extracted['id'], 'expected_databases': count,
+                      'evidence_version': evidence_version,
                       'result': 'NOT TESTED', 'extraction_cleanup': 'NOT TESTED',
                       'databases': databases, 'image_probes': {}}
             if record is not None:

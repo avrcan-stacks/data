@@ -21,7 +21,7 @@ python3 data-backup/tests/synthetic_recovery.py
 
 The integration scripts require Docker and the version-matched fixture images listed in the scripts. They use newly created Docker containers without application network access and synthetic data only. The full recovery test uses a disposable encrypted Borg repository. Test and runtime results are recorded in the [implementation report](../docs/reports/DATA-BACKUP-01-IMPLEMENTATION-REPORT.md).
 
-The local correction uses comparison policy `legacy-representation-v1` and the
+The V1 reader uses comparison policy `legacy-representation-v1` and the
 pinned PostgreSQL parser in `requirements-compare.txt`. CHECK differences pass
 only when their supported parse trees match, preserving all constraint attributes
 and removing only parser source locations. Missing or unsupported parsers keep
@@ -33,6 +33,10 @@ underlying ACL is NULL and PostgreSQL's object-specific `acldefault` exactly
 matches the captured ACL, including owner/grantor/grantee and grant options.
 Legacy capture conflates empty ACLs with NULL. Consequently, a captured NULL
 versus a restored explicit ACL remains a failure, as do unsupported ACL classes.
-No capture format, archive or manifest is rewritten. See the
-[correction report](../docs/reports/DATA-BACKUP-02-CORRECTION-REPORT.md).
-Production installation and production-data recovery require separate approval.
+The V2 writer adds authenticated resolved catalog evidence from the dump's
+exported snapshot. V2 verification checks both independent catalogs, including
+types, casts, operators, constraint and index properties, trigger state and
+collation versions. Historical archives and manifests keep their original bytes.
+See the [Evidence V2 report](../docs/reports/DATA-BACKUP-03-FINAL-CORRECTION-REPORT.md).
+Production installation, the first V2 backup and full recovery acceptance each
+require separate approval.
