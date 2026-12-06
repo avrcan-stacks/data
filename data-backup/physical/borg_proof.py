@@ -1,11 +1,12 @@
 """Borg control checks shared by the physical procedure and its custody probe."""
 import hashlib
 import json
+import os
 from pathlib import PurePosixPath
 import re
 import stat
 
-from ledger import DIGEST, NAME, encode, write_once
+from ledger import DIGEST, NAME, encode, write_once, sync_dir
 
 
 ARCHIVE_NAME = re.compile(r"pg16-physical-[0-9]{8}T[0-9]{6}Z")
@@ -91,7 +92,19 @@ def record_receipt(path, candidate, proof):
         status_ok(proof["create_exit_status"])
     receipt = encode({"candidate": candidate, "proof": proof})
     try:
-        if path.read_bytes() == receipt:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise RuntimeError("unsafe existing receipt")
+            if stream.read() != receipt:
+                raise RuntimeError("existing receipt conflicts")
+            os.fsync(stream.fileno())
+            current = path.lstat()
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                raise RuntimeError("receipt identity changed")
+            sync_dir(path.parent)
             return
     except FileNotFoundError:
         write_once(path, receipt)

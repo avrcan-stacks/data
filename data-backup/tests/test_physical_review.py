@@ -110,7 +110,7 @@ class PhysicalReviewTests(unittest.TestCase):
             child.assert_not_called()
             cleaned = []
             with self.assertRaises(OSError):
-                guarded(attempt, lambda: True, lambda: self.fail("launched"), lambda: cleaned.append(True))
+                guarded(attempt, lambda: True, lambda: self.fail("launched"), lambda: (cleaned.append(True), 0)[1])
             self.assertEqual(cleaned, [True])
 
     def test_startup_error_is_logged_before_retry_and_scratch_stays_private(self):
@@ -147,24 +147,31 @@ class PhysicalReviewTests(unittest.TestCase):
         cleaned = []
         with self.assertRaises(RuntimeError):
             with shared_lock(first, path, (inode.st_dev, inode.st_ino)):
-                guarded(first, lambda: False, lambda: self.fail("launched"), lambda: cleaned.append(1))
+                guarded(first, lambda: False, lambda: self.fail("launched"), lambda: (cleaned.append(1), 0)[1])
         self.assertEqual(self.record("first", "guard-admission")["state"], "hold")
         second = self.attempt("retry", retry_of="first", reason="guard-recovered")
         with shared_lock(second, path, (inode.st_dev, inode.st_ino)):
-            self.assertEqual(guarded(second, lambda: True, lambda: 5, lambda: cleaned.append(2)), 5)
+            self.assertEqual(guarded(second, lambda: True, lambda: 5, lambda: (cleaned.append(2), 0)[1]), 5)
         self.assertEqual(path.stat().st_ino, inode.st_ino)
         self.assertEqual(cleaned, [1, 2])
         self.assertEqual(self.record("retry", "cleanup-finish")["exit_status"], 0)
 
     def test_wal_command_is_strict_and_payload_symlink_rejected(self):
-        data = self.root / "data"
+        payload = self.root / "payload"
+        payload.mkdir()
+        data = payload / "data"
         data.mkdir()
-        (self.root / "metadata").mkdir()
-        (self.root / "production-image.tar").symlink_to(self.script)
-        manifest = self.root / "SHA256SUMS"
-        manifest.touch()
-        with self.assertRaises(ValueError):
-            verify_outer(self.root, sha256(manifest))
+        (payload / "metadata").mkdir()
+        image = payload / "production-image.tar"
+        image.write_bytes(b"synthetic")
+        manifest = payload / "SHA256SUMS"
+        manifest.write_text(f"{sha256(image)}  production-image.tar\n")
+        expected = sha256(manifest)
+        self.assertEqual(verify_outer(payload, expected)["files"], 1)
+        image.unlink()
+        image.symlink_to(self.script)
+        with self.assertRaisesRegex(ValueError, "unsafe payload file"):
+            verify_outer(payload, expected)
         command = wal_argv(data, "sha256:" + REPO, "pb-verify-synthetic", "999:999")
         self.assertEqual(command[-2:], ["-e", "/verify"])
         self.assertIn("--network=none", command)

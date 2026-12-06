@@ -165,26 +165,35 @@ def shared_lock(attempt, path, inode):
 
 
 def guarded(attempt, probe, operation, cleanup):
-    """Admission and final resource samples supplement the continuous site guard."""
-    try:
-        ready = bool(probe())
-        attempt.event("guard-admission", state="go" if ready else "hold")
+    """Probe returns exactly True. Cleanup returns an integer process status."""
+    def sample(event):
+        try:
+            value = probe()
+        except BaseException as exc:
+            attempt.event(event, state="hold", failure=type(exc).__name__)
+            raise
+        ready = value is True
+        attempt.event(event, state="go" if ready else "hold")
         if not ready:
             raise RuntimeError("resource guard blocked the operation")
+
+    try:
+        sample("guard-admission")
         result = operation()
-        healthy = bool(probe())
-        attempt.event("guard-final", state="go" if healthy else "hold")
-        if not healthy:
-            raise RuntimeError("resource guard held after the operation")
+        sample("guard-final")
         return result
     finally:
-        # Cleanup must still run if durable evidence storage fails.
+        # Keep the active operation exception as context if cleanup also fails.
         try:
             attempt.event("cleanup-start")
         finally:
             try:
-                cleanup()
+                status = cleanup()
+                valid = type(status) is int and status == 0
+                attempt.event("cleanup-finish", exit_status=status if type(status) is int else None,
+                              state="pass" if valid else "hold")
+                if not valid:
+                    raise RuntimeError("cleanup did not verify success")
             except BaseException as exc:
-                attempt.event("cleanup-finish", failure=type(exc).__name__)
+                attempt.event("cleanup-error", failure=type(exc).__name__)
                 raise
-            attempt.event("cleanup-finish", exit_status=0)

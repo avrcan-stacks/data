@@ -13,7 +13,7 @@ Applies to the exact-image, plain-format PG16 procedure documented in Issue #2. 
 
 - Pin the production source system identifier, major, image ID and platform. Check tablespaces, symlink policy and slot headroom. Capture required WAL alongside the plain data and SHA-256 PostgreSQL manifest. Use an exact-image `pg_verifybackup -e` with WAL parsing on both capture and full readback. `verify.py wal` emits failure when that command fails. Use its read-only bind, network-none container and unique task-owned name. Keep the inspect/log/cleanup ledger under the guard. Use `verify.py outer` for the whole payload and `verify.py image` for the pinned OCI index, runtime config, children, layers and outer export digest. Retain a protected receipt that binds the manifest hashes and the exact recovery endpoint.
 - Reconcile the complete protected archive name/ID inventory with the approved repo ID and encryption mode. Reserve a durable once-only intent per archive namespace, independent of the attempt directory. `borg_proof.create_once` requires authenticated pre/post listing adapters, a fixed Borg child and exact repo/archive pin matching. `create_worker.create` rechecks identity, namespace and admission inside the Borg exclusive lock. It writes the actual Borg return and worker status before loading metadata. The parent records the actual process exit before parsing any metadata. A Borg exit of 1, any nonzero or missing process exit, type error, interruption, or a failed receipt write is HOLD.
-- A possibly committed create gets no automatic repeat. On separate read-only resume authorization, reconcile the exact archived name/ID against the independent pin and the unchanged complete protected inventory under the Borg lock. Keep any historical create status that was unavailable explicitly unknown. Use `borg_proof.check_member` to enforce safe members and a disposable destination before a separately authorized full readback. Reject links and special files. Keep process results and archived-content integrity as separate facts. `record_receipt` fails if the readback evidence is missing, any verification status is nonzero, or an existing receipt conflicts. Identical receipts are idempotent.
+- A possibly committed create gets no automatic repeat. On separate read-only resume authorization, reconcile the exact archived name/ID against the independent pin and the unchanged complete protected inventory under the Borg lock. Keep any historical create status that was unavailable explicitly unknown. Use `borg_proof.check_member` to validate archive item paths, types and link metadata. Before full readback, the separately reviewed extraction adapter must record destination containment, canonical safe paths, absence of symlinks and absence of production mounts. A complete extraction adapter is still required. Reject links and special files. Keep process results and archived-content integrity as separate facts. `record_receipt` fails if the readback evidence is missing, any verification status is nonzero, or an existing receipt conflicts. Identical receipts are idempotent.
 - For a separately authorized recovery rehearsal, use verified readback to create the disposable writable clone. Restrict its binds to clone data and isolated configuration, peer-only Unix sockets and no network/ports. Disable archiving, remote restore, standby and subscription connections, autovacuum and cron launching, and use the exact recorded image. Verify WAL consistency/end LSN, timeline and system ID. Record logs and inspect for **each** failed or successful boot. Record exact checked object/row/heap scope, checksum setting and exclusions. Verify temporary slot cleanup and stable production state after the run. The scripts here provide verification and evidence primitives. The source-specific capture and isolated recovery commands still need a separately reviewed frozen launch spec.
 
 ## Owner-run off-host custody for pg16-physical-20261206T191727Z
@@ -75,3 +75,19 @@ Use the owner-controlled Dell XPS WSL or another expressly approved independent 
    ```
 
 7. Verify `image-finish.json`, `custody-finish.json` and `result.json` in the durable ledger. Require both exits 0 and result `pass`. Release the HEL1 lock and record completion or the failure class. For a retry, use a unique run ID with `--retry-of PRIOR_RUN_ID --reason approved-read-only-resume` after reconciling the cause and confirming the window. Report only independent endpoint attestation, UTC times, command IDs/statuses, approved content/identity hashes and limits. Retain HOLD pending independent evidence. This verifies recovery of the key, passphrase, access, one pinned member and the separate image export. A full restore is a separate operation.
+
+
+## Correction contracts
+
+Admission callbacks return exactly boolean True for success. False, integers including zero,
+missing values and exceptions hold the operation. Cleanup callbacks return an integer process
+status, with exactly zero indicating success. Boolean values are invalid cleanup statuses.
+Cleanup runs on every exit path. Its failure invalidates success and preserves an active
+operation exception in the exception context and a separate cleanup ledger record.
+
+Identical receipt retries verify ownership, mode, regular-file type, link count and inode,
+then fsync the file and parent directory. Any failure keeps HOLD. Conflicting bytes remain
+an error. Independent archive pins and readback proof are required on every call.
+
+The Borg matrix runs the physical fixture in its pinned 1.2.0 image for push and pull request
+events. The 1.2.8 matrix retains the existing compatibility fixture.
