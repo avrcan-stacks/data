@@ -27,7 +27,7 @@ def main():
         env = {
             "PATH": "/usr/bin:/bin", "HOME": str(root), "BORG_BASE_DIR": str(root / "borg"),
             "BORG_RSH": str(fake_ssh), "BORG_PASSPHRASE": "synthetic-only",
-            "LC_ALL": "C.UTF-8",
+            "LC_ALL": "C.UTF-8", "USER": "data-backup-ci", "LOGNAME": "data-backup-ci",
         }
         repo = "ssh://fixture" + str(root / "repo")
         archive = "pg16-physical-20261206T191727Z"
