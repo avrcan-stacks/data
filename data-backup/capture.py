@@ -15,6 +15,7 @@ import sys
 import tempfile
 from urllib.parse import quote
 import evidence
+import evidence_v2
 import capacity
 
 CLUSTERS = (("postgres", 19), ("postgis", 16), ("immich-db", 18))
@@ -61,7 +62,7 @@ def sql(container, database, query):
         raise CaptureError(f"{container}: invalid discovery output") from exc
 
 @contextmanager
-def snapshot(container, database):
+def snapshot(container, database, *, semantic=True):
     """Keep the exporting read-only transaction open until the dump finishes."""
     connection = database_arg(database)
     command = ['docker', 'exec', '-i', container, 'sh', '-c',
@@ -79,10 +80,12 @@ def snapshot(container, database):
                 raise CaptureError('snapshot export failed')
 
             def query(statement):
+                settings = (evidence_v2.SESSION if semantic else
+                            "SET LOCAL timezone='UTC'; SET LOCAL datestyle='ISO, YMD'; "
+                            "SET LOCAL search_path=pg_catalog; ")
                 prefix = ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; "
                           f"SET TRANSACTION SNAPSHOT '{token}'; SET LOCAL statement_timeout='5min'; "
-                          "SET LOCAL timezone='UTC'; SET LOCAL datestyle='ISO, YMD'; "
-                          "SET LOCAL search_path=pg_catalog; ")
+                          + settings)
                 return sql(container, database, prefix + statement)
             yield token, query
         finally:
@@ -119,13 +122,25 @@ def manifest(stage):
 
 def verify(stage):
     try:
-        expected = json.loads((stage / 'SHA256SUMS.json').read_text(encoding='utf-8'))
+        expected = evidence_v2.strict_json((stage / 'SHA256SUMS.json').read_bytes())
     except (OSError, ValueError) as exc:
         raise CaptureError('missing or malformed manifest') from exc
     if not isinstance(expected, dict) or not expected or manifest(stage) != expected:
         raise CaptureError('manifest mismatch')
+    return expected
 
-def capture(root, reserve_bytes, scratch=None):
+
+def read_inventory(stage, checksums):
+    try:
+        inventory = evidence_v2.strict_json((stage / 'inventory.json').read_bytes())
+        version = evidence_v2.validate_inventory(stage, inventory, checksums)
+        return inventory, version
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        raise CaptureError('invalid or unsupported archive evidence format') from None
+
+def capture(root, reserve_bytes, scratch=None, *, evidence_version=evidence_v2.VERSION):
+    if type(evidence_version) is not int or evidence_version not in (1, evidence_v2.VERSION):
+        raise CaptureError('unsupported capture evidence version')
     os.umask(0o077)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink() or root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077:
@@ -160,6 +175,8 @@ def capture(root, reserve_bytes, scratch=None):
                 else:
                     total += int(entry['size'])
             found['excluded'] = excluded
+            if evidence_version == evidence_v2.VERSION:
+                found['evidence_version'] = evidence_version
             inventory[container] = found
         # Logical output can be larger than its on-disk input. Budget a second
         # copy on the readback filesystem, including when both paths share it.
@@ -180,7 +197,8 @@ def capture(root, reserve_bytes, scratch=None):
                 docker(container, 'exec pg_dumpall -w -U "$POSTGRES_USER" --roles-only --quote-all-identifiers', stdout=f, **writer)
             with (cluster / 'tablespaces.sql').open('xb') as f:
                 docker(container, 'exec pg_dumpall -w -U "$POSTGRES_USER" --tablespaces-only', stdout=f, **writer)
-            for key, statement in (('roles', evidence.ROLES), ('database_metadata', evidence.DATABASES),
+            database_sql = evidence.DATABASES_V2 if evidence_version == evidence_v2.VERSION else evidence.DATABASES
+            for key, statement in (('roles', evidence.ROLES), ('database_metadata', database_sql),
                                    ('tablespace_metadata', evidence.TABLESPACES)):
                 inventory[container][key] = sql(container, 'postgres', statement)
             dbs = [x for x in inventory[container]['databases'] if x['allow_connections']]
@@ -189,14 +207,26 @@ def capture(root, reserve_bytes, scratch=None):
                 name = db['name']
                 db['file'] = f'db-{index:04d}.dump'
                 path = cluster / db['file']
-                with snapshot(container, name) as (token, query):
+                with snapshot(container, name, semantic=evidence_version == evidence_v2.VERSION) as (token, query):
+                    if evidence_version == evidence_v2.VERSION:
+                        witness = query(evidence_v2.DRIFT)
                     db['extensions'] = query(EXTENSIONS)
-                    db['evidence'] = evidence.database(query, db['extensions'])
+                    db['evidence'] = evidence.database(query, db['extensions'],
+                                                       semantic=evidence_version == evidence_v2.VERSION)
+                    if evidence_version == evidence_v2.VERSION:
+                        semantic = evidence_v2.collect(query)
                     with path.open('xb') as f:
                         docker(container, 'exec pg_dump -U "$POSTGRES_USER" -w -Fc --create --snapshot="$2" --lock-wait-timeout=30s -d "$1"',
                                database_arg(name), token, stdout=f, **writer)
+                    if evidence_version == evidence_v2.VERSION:
+                        current = sql(container, name, 'BEGIN READ ONLY; ' + evidence_v2.SESSION + evidence_v2.DRIFT)
+                        if current != witness:
+                            raise InventoryDrift(f'{container}: database schema inventory changed during capture')
                 if path.stat().st_size == 0:
                     raise CaptureError(f'{container}: empty dump')
+                if evidence_version == evidence_v2.VERSION:
+                    db['evidence_v2'] = evidence_v2.bind(
+                        semantic, name, db['file'], sha256(path), path.stat().st_size)
                 with path.open('rb') as f:
                     if not docker(container, 'exec pg_restore --list', stdin=f):
                         raise CaptureError(f'{container}: dump has no table of contents')
@@ -207,7 +237,10 @@ def capture(root, reserve_bytes, scratch=None):
                 raise InventoryDrift(f'{container}: database or global role inventory changed during capture')
         capacity.require(reserve_bytes, (stage, 0))
         write_json(stage / 'inventory.json', inventory)
+        if evidence_version == evidence_v2.VERSION:
+            evidence_v2.write_format(stage / evidence_v2.FORMAT_FILE)
         checksums = manifest(stage)
+        evidence_v2.validate_inventory(stage, inventory, checksums)
         for filename in checksums:
             with (stage / filename).open('rb') as file:
                 os.fsync(file.fileno())

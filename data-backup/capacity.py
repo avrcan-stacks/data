@@ -1,9 +1,11 @@
 """Filesystem budgets and reserve checks for long-running writes."""
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import shutil
 import signal
 import subprocess
+import tempfile
 
 GIB = 1024**3
 DEFAULT_RESERVE = 80 * GIB
@@ -46,14 +48,26 @@ def run(command, watch, *, reserve, input_bytes=None, **kwargs):
     """Stop a writer at the reserve plus margin, then wait for it to exit."""
     paths = [(path, 0) for path in watch]
     require(reserve, *paths)
-    with subprocess.Popen(command, start_new_session=True, **kwargs) as process:
+    with ExitStack() as stack:
+        if input_bytes is not None:
+            if not paths or kwargs.get('stdin') != subprocess.PIPE:
+                raise ValueError('managed byte input requires a watched filesystem and stdin pipe')
+            # Retrying communicate() after timeout can leave an unfinished
+            # stdin pipe unregistered. An unlinked file supplies stdin
+            # without a pipe and stays inside the watched storage budget.
+            directory = paths[0][0]
+            require(reserve, (directory, len(input_bytes)), *paths[1:])
+            stream = stack.enter_context(tempfile.TemporaryFile(dir=directory))
+            stream.write(input_bytes)
+            stream.seek(0)
+            kwargs['stdin'] = stream
+        process = stack.enter_context(subprocess.Popen(command, start_new_session=True, **kwargs))
         try:
             while True:
                 try:
-                    output, error = process.communicate(input=input_bytes, timeout=0.1)
+                    output, error = process.communicate(timeout=0.1)
                     break
                 except subprocess.TimeoutExpired:
-                    input_bytes = None
                     require(reserve, *paths)
             require(reserve, *paths)
         except BaseException:

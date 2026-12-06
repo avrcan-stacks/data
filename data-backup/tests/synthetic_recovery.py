@@ -20,6 +20,7 @@ import offsite
 import integrity
 import recovery
 from synthetic_postgres import IMAGES
+from evidence_v2_fixtures import DDL, PARTITIONS
 
 
 def docker(*args):
@@ -93,8 +94,11 @@ def main():
                 return docker('exec', name, 'psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-U',
                               'postgres', '-d', database, '-c', statement)
             for _ in range(60):
-                ready = subprocess.run(['docker', 'exec', name, 'pg_isready'], stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL)
+                # The image entrypoint also starts a transient postmaster
+                # during initialization. Wait for the final postgres PID 1.
+                ready = subprocess.run(['docker', 'exec', name, 'sh', '-ec',
+                                        'test "$(cat /proc/1/comm)" = postgres && pg_isready -q'],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if ready.returncode == 0:
                     break
                 time.sleep(1)
@@ -117,9 +121,11 @@ def main():
                  ALTER TABLE synthetic.items ENABLE ROW LEVEL SECURITY;
                  ALTER TABLE synthetic.items FORCE ROW LEVEL SECURITY;
                  CREATE POLICY reader_policy ON synthetic.items FOR SELECT TO synthetic_reader USING (id > 1);""")
+            sql('synthetic_db', DDL + PARTITIONS)
             if major == 16:
                 sql('synthetic_db', '''CREATE SCHEMA spatial; CREATE EXTENSION postgis WITH SCHEMA spatial;
                     CREATE TABLE synthetic.locations(id int primary key, geom spatial.geometry(Point,4326));
+                    CREATE INDEX location_gist ON synthetic.locations USING gist(geom);
                     INSERT INTO synthetic.locations VALUES (1,spatial.ST_SetSRID(spatial.ST_MakePoint(1,2),4326));''')
             if major == 18:
                 sql('synthetic_db', '''CREATE EXTENSION vector; CREATE EXTENSION vchord;
@@ -150,6 +156,7 @@ def main():
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             repo_id = offsite.repository_id(repo, env)
             state = offsite.archive(stage, root, repo, repo_id, env, dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc))
+            assert state['evidence_version'] == 2
             integrity.verify(repo, repo_id, env)
             images = {name: docker('image','inspect','--format','{{.Id}}',image).decode().strip()
                       for (name, _), (image, _) in zip(names, IMAGES)}
@@ -198,8 +205,16 @@ def main():
                 assert 'manifest differs' in str(exc)
             else:
                 raise RuntimeError('invalid manifest fingerprint accepted')
+            try:
+                recovery.recover({**state, 'evidence_version': 1}, root, repo, repo_id, env, names, images)
+            except recovery.RecoveryError as exc:
+                assert 'evidence version differs' in str(exc)
+            else:
+                raise RuntimeError('evidence downgrade accepted')
             assert not list(root.glob('data-recovery-*'))
-            print(f'PASS uid {os.geteuid()}, PostgreSQL 16, 18, 19: 9 databases, roles/membership, ACLs, owners, extension/schema/data, remapped tablespaces, inactive cron')
+            print(f'PASS Evidence V2 encrypted Borg recovery, uid {os.geteuid()}, PostgreSQL 16, 18, 19: '
+                  '9 databases, resolved catalog evidence, roles/membership, ACLs, owners, '
+                  'extension/schema/data, remapped tablespaces, inactive cron, downgrade rejected')
     finally:
         for name, _ in names:
             subprocess.run(['docker', 'rm', '-f', '-v', name], stdout=subprocess.DEVNULL,

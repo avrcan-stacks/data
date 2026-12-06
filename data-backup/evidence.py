@@ -39,6 +39,11 @@ SELECT coalesce(jsonb_object_agg(datname, jsonb_build_array(
 )), '{}')::text FROM pg_database d WHERE datname <> 'template0'
 """
 
+DATABASES_V2 = DATABASES.replace(
+    '(SELECT jsonb_agg(a::text ORDER BY a::text COLLATE "C") FROM unnest(datacl) a)',
+    '''CASE WHEN datacl IS NULL THEN NULL ELSE
+       (SELECT coalesce(jsonb_agg(a::text ORDER BY a::text COLLATE "C"),'[]') FROM unnest(datacl) a) END''')
+
 TABLESPACES = """
 SELECT coalesce(jsonb_object_agg(spcname, jsonb_build_object(
  'owner',pg_get_userbyid(spcowner),'path',pg_tablespace_location(oid),
@@ -97,6 +102,11 @@ SELECT coalesce(jsonb_agg(jsonb_build_array(kind,name,pg_get_userbyid(owner),
  ORDER BY kind COLLATE "C",name COLLATE "C"), '[]')::text FROM objects
 """
 
+OBJECTS_V2 = OBJECTS.replace(
+    '(SELECT jsonb_agg(a::text ORDER BY a::text COLLATE "C") FROM unnest(acl) a)',
+    '''CASE WHEN acl IS NULL THEN NULL ELSE
+       (SELECT coalesce(jsonb_agg(a::text ORDER BY a::text COLLATE "C"),'[]') FROM unnest(acl) a) END''')
+
 # Only local ordinary heaps are sampled. A primary-key prefix uses index order.
 # Without a primary key deterministic JSON ordering may scan the chosen heap.
 SAMPLE_SQL = """
@@ -122,9 +132,9 @@ CRON = """SELECT jsonb_build_array(count(*),
  encode(sha256(convert_to(coalesce(string_agg(to_jsonb(j)::text,E'\\n' ORDER BY jobid),''),'UTF8')),'hex'))::text
  FROM cron.job j"""
 
-def database(query, extensions):
+def database(query, extensions, *, semantic=False):
     samples = [query(statement) for statement in query(SAMPLE_SQL)]
-    result = {'objects': query(OBJECTS), 'samples': samples}
+    result = {'objects': query(OBJECTS_V2 if semantic else OBJECTS), 'samples': samples}
     if any(ext['name'] == 'pg_cron' for ext in extensions):
         result['cron'] = query(CRON)
     return result
